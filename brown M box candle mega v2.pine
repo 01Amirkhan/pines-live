@@ -1,0 +1,1084 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+//@version=5
+indicator("NIFTY OR Breakout + India VIX + PCR Signal + PrevClose", overlay=true, max_labels_count=500)
+
+// ============================================================================
+// NOTES BEFORE YOU USE THIS
+// 1) Best run on a 15-MINUTE NIFTY chart (chart timeframe = 15). The opening
+//    range is built from the two 15-min bars that make up 09:15-09:45.
+// 2) India VIX symbol on TradingView is usually "NSE:INDIAVIX" — verify by
+//    typing "INDIA VIX" in the symbol search and copying the exact ticker
+//    into the input box below if it differs.
+// 3) PCR (Put-Call Ratio): Pine Script CANNOT fetch live data from Upstox or
+//    any website - it only reads TradingView-listed symbols, and NSE PCR
+//    isn't one of them. So PCR here is a MANUAL input ("Current PCR" in the
+//    PCR Zones group) - check Upstox's NIFTY50 PCR page yourself and type
+//    the number in; the script instantly re-checks it against your zones.
+// 4) This is a signal/visualization tool, not an order-execution system, and
+//    nothing here is financial advice — verify signals before acting on them.
+// 5) GROUP A (DojiBuy/DojiSell) pulls 3-min and 5-min data via
+//    request.security() from whatever chart TF you're on. Like any
+//    lower-timeframe request.security() call, the CURRENT (still-forming)
+//    3min/5min candle can repaint until it closes — treat live DojiBuy/
+//    DojiSell prints as provisional until that bar finishes, same as the
+//    rest of this script's intrabar signals.
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+// INPUTS
+// ---------------------------------------------------------------------------
+bodyRatioThreshold = input.float(0.65, "Min body-to-range ratio (strong candle)", minval=0.1, maxval=1.0, step=0.05)
+vixSymbol           = input.symbol("NSE:INDIAVIX", "India VIX symbol (TradingView)")
+vixLookbackTF       = input.timeframe("60", "VIX candle timeframe to check tightness (e.g. 60 = 1h)")
+vixLookbackBars      = input.int(6, "How many recent VIX candles to check", minval=2)
+stagnantRangePct    = input.float(3.5, "VIX stagnant if recent range % <", minval=0.1, step=0.1)
+showORLines         = input.bool(true, "Plot opening range high/low lines")
+sessionStr          = "0915-0945"   // opening range window, IST
+
+// ---- PCR (Put-Call Ratio) — MANUAL input, since Pine Script cannot fetch
+// live data from Upstox or any website. Update this number yourself from
+// the Upstox NIFTY50 PCR page (or wherever you track it) whenever it moves;
+// the zone logic below re-checks it instantly against your two ranges.
+pcrManual   = input.float(0.59, "Current PCR (update manually)", step=0.01, group="PCR Zones")
+pcrLowMin   = input.float(0.40, "PCR Low Zone Min", group="PCR Zones")
+pcrLowMax   = input.float(0.60, "PCR Low Zone Max", group="PCR Zones")
+pcrHighMin  = input.float(1.50, "PCR High Zone Min", group="PCR Zones")
+pcrHighMax  = input.float(2.00, "PCR High Zone Max", group="PCR Zones")
+
+// ---------------------------------------------------------------------------
+// STATE (persists across bars, resets each new day)
+// ---------------------------------------------------------------------------
+var float orHigh   = na
+var float orLow    = na
+var bool  ceFired  = false
+var bool  peFired  = false
+
+newDay = ta.change(time("D")) != 0
+if newDay
+    orHigh  := na
+    orLow   := na
+    ceFired := false
+    peFired := false
+
+// ---------------------------------------------------------------------------
+// OPENING RANGE (09:15-09:45) — build from bars inside that session window
+// ---------------------------------------------------------------------------
+inORSession = not na(time(timeframe.period, sessionStr))
+
+if inORSession
+    orHigh := na(orHigh) ? high : math.max(orHigh, high)
+    orLow  := na(orLow)  ? low  : math.min(orLow, low)
+
+// ---------------------------------------------------------------------------
+// CONFIRMATION CANDLE (3rd 15-min bar onward, i.e. bars after 09:45)
+// ---------------------------------------------------------------------------
+bodyRatio  = (high - low) == 0 ? 0.0 : math.abs(close - open) / (high - low)
+isBullish  = close > open
+isBearish  = close < open
+
+canCheckCE = not inORSession and not na(orHigh) and not ceFired
+canCheckPE = not inORSession and not na(orLow)  and not peFired
+
+ceSignal = canCheckCE and close > orHigh and isBullish and bodyRatio >= bodyRatioThreshold and barstate.isconfirmed
+peSignal = canCheckPE and close < orLow  and isBearish and bodyRatio >= bodyRatioThreshold and barstate.isconfirmed
+
+if ceSignal
+    ceFired := true
+if peSignal
+    peFired := true
+
+// ---------------------------------------------------------------------------
+// INDIA VIX — pulled live from TradingView, no external API/telegram needed.
+// "Stagnant" = VIX's own recent candles (default: last 6 hourly bars, right
+// around/before market open) are sitting in a very tight range — the doji
+// cluster pattern from your reference chart — NOT a long calendar-period range.
+// ---------------------------------------------------------------------------
+vixLTP        = request.security(vixSymbol, timeframe.period, close, lookahead=barmerge.lookahead_off)
+vixHiLookback = request.security(vixSymbol, vixLookbackTF, ta.highest(high, vixLookbackBars), lookahead=barmerge.lookahead_off)
+vixLoLookback = request.security(vixSymbol, vixLookbackTF, ta.lowest(low, vixLookbackBars), lookahead=barmerge.lookahead_off)
+
+vixRangePct  = vixLoLookback != 0 ? (vixHiLookback - vixLoLookback) / vixLoLookback * 100 : 0.0
+
+// VIX-stagnant check is only valid between 09:00 and 15:40 IST — hardcoded to
+// "Asia/Kolkata" so this stays correct even if the CHART's own timezone is set
+// to UTC or anything else (hour/minute alone follow the chart's timezone, which
+// caused this to read YES/valid at wrong times when the chart wasn't on IST).
+// Outside 09:00-15:40 IST (before 9am, or after 3:40pm) it's forced to false,
+// so SUPER BUY/SELL and the debug table's "Stagnant?" line can never fire
+// or read YES post-3:40pm — everything else about the calc is unchanged.
+istHour      = hour(time, "Asia/Kolkata")
+istMinute    = minute(time, "Asia/Kolkata")
+vixTimeValid = (istHour * 60 + istMinute) >= (9 * 60) and (istHour * 60 + istMinute) <= (15 * 60 + 40)
+vixStagnant  = vixRangePct < stagnantRangePct and vixTimeValid
+
+// ---------------------------------------------------------------------------
+// PCR (Put-Call Ratio) — MANUAL VALUE, only cares about two extreme zones:
+//   0.40-0.60  -> very low PCR (call-heavy)  -> "PCR LOW ZONE" flag
+//   1.50-2.00  -> very high PCR (put-heavy)  -> "PCR HIGH ZONE" flag
+// Since Pine can't pull this from Upstox live, pcrManual (input above) is
+// whatever number you last typed in. Fires ONCE per zone entry (not every
+// bar it stays inside), and resets so it can fire again next re-entry.
+// ---------------------------------------------------------------------------
+pcrValue = pcrManual
+
+pcrInLowZone  = not na(pcrValue) and pcrValue >= pcrLowMin  and pcrValue <= pcrLowMax
+pcrInHighZone = not na(pcrValue) and pcrValue >= pcrHighMin and pcrValue <= pcrHighMax
+
+var bool pcrLowActive  = false
+var bool pcrHighActive = false
+
+pcrLowSignal  = pcrInLowZone  and not pcrLowActive
+pcrHighSignal = pcrInHighZone and not pcrHighActive
+
+if pcrInLowZone
+    pcrLowActive := true
+else
+    pcrLowActive := false
+
+if pcrInHighZone
+    pcrHighActive := true
+else
+    pcrHighActive := false
+
+// ---------------------------------------------------------------------------
+// SUPER BUY / SUPER SELL — breakout signal fires AND VIX has been
+// stagnant/range-bound over the lookback window at the same time.
+// This is your "VIX stagnant => one-direction expansion move" condition.
+// ---------------------------------------------------------------------------
+superBuy  = ceSignal and vixStagnant
+superSell = peSignal and vixStagnant
+
+// ---------------------------------------------------------------------------
+// PLOTTING — buy/sell markers directly on chart (no telegram)
+// ---------------------------------------------------------------------------
+// Regular signals only draw when it ISN'T a super signal, so the two never overlap on the same bar
+plotshape(ceSignal and not superBuy, title="CE Buy Signal", style=shape.triangleup, location=location.belowbar,
+     color=color.new(color.green, 0), size=size.small, text="BUY\nCE")
+
+plotshape(peSignal and not superSell, title="PE Sell Signal", style=shape.triangledown, location=location.abovebar,
+     color=color.new(color.red, 0), size=size.small, text="SELL\nPE")
+
+// Super signals — bigger marker, gold/purple, clearly distinct
+plotshape(superBuy, title="SUPER BUY Signal", style=shape.labelup, location=location.belowbar,
+     color=color.new(color.olive, 0), size=size.small, text="SUPER\nBUY", textcolor=color.white)
+
+plotshape(superSell, title="SUPER SELL Signal", style=shape.labeldown, location=location.abovebar,
+     color=color.new(color.purple, 0), size=size.small, text="SUPER\nSELL", textcolor=color.white)
+
+// PCR zone markers — small, fixed above/below bar so they don't clash with CE/PE shapes
+plotshape(pcrLowSignal, title="PCR Low Zone", style=shape.diamond, location=location.abovebar,
+     color=color.new(color.red, 0), size=size.tiny, text="PCR\nLOW")
+
+plotshape(pcrHighSignal, title="PCR High Zone", style=shape.diamond, location=location.belowbar,
+     color=color.new(color.green, 0), size=size.tiny, text="PCR\nHIGH")
+
+// Opening range guide lines for the day
+var line orHighLine = na
+var line orLowLine  = na
+if showORLines and newDay
+    line.delete(orHighLine)
+    line.delete(orLowLine)
+    orHighLine := na
+    orLowLine  := na
+
+if showORLines and not inORSession and not na(orHigh)
+    if na(orHighLine)
+        orHighLine := line.new(bar_index, orHigh, bar_index, orHigh, extend=extend.right, color=color.new(color.blue, 40), style=line.style_dashed)
+        orLowLine  := line.new(bar_index, orLow,  bar_index, orLow,  extend=extend.right, color=color.new(color.orange, 40), style=line.style_dashed)
+
+// ---------------------------------------------------------------------------
+// LABELS — full context (OR level, candle stats, VIX, stagnation note)
+// ---------------------------------------------------------------------------
+if ceSignal
+    ceHeader = superBuy ? "⭐ SUPER BUY (CE)" : "CE BUY"
+    ceTxt = ceHeader + "\nOR High: " + str.tostring(orHigh, "#.##") +
+             "\nClose: " + str.tostring(close, "#.##") +
+             "\nBody: " + str.tostring(bodyRatio * 100, "#") + "%" +
+             "\nVIX: " + str.tostring(vixLTP, "#.##") +
+             (vixStagnant ? "\n⚠ VIX tight " + str.tostring(vixLoLookback, "#.##") + "-" + str.tostring(vixHiLookback, "#.##") + " (last " + str.tostring(vixLookbackBars) + " " + vixLookbackTF + "m bars) — bigger one-directional move favored" : "")
+    label.new(bar_index, low, ceTxt, style=label.style_label_up, color=color.new(superBuy ? color.olive : color.green, 0),
+         textcolor=color.white, size=superBuy ? size.tiny : size.small, yloc=yloc.belowbar)
+
+if peSignal
+    peHeader = superSell ? "⭐ SUPER SELL (PE)" : "PE SELL"
+    peTxt = peHeader + "\nOR Low: " + str.tostring(orLow, "#.##") +
+             "\nClose: " + str.tostring(close, "#.##") +
+             "\nBody: " + str.tostring(bodyRatio * 100, "#") + "%" +
+             "\nVIX: " + str.tostring(vixLTP, "#.##") +
+             (vixStagnant ? "\n⚠ VIX tight " + str.tostring(vixLoLookback, "#.##") + "-" + str.tostring(vixHiLookback, "#.##") + " (last " + str.tostring(vixLookbackBars) + " " + vixLookbackTF + "m bars) — bigger one-directional move favored" : "")
+    label.new(bar_index, high, peTxt, style=label.style_label_down, color=color.new(superSell ? color.purple : color.red, 0),
+         textcolor=color.white, size=superSell ? size.tiny : size.small, yloc=yloc.abovebar)
+
+// ---- PCR zone labels ----
+if pcrLowSignal
+    label.new(bar_index, low, "PCR LOW ZONE\n" + str.tostring(pcrValue, "#.##"),
+         style=label.style_label_up, color=color.new(color.red, 0), textcolor=color.white, size=size.small)
+    alert("PCR entered LOW zone (0.40-0.60): " + str.tostring(pcrValue, "#.##"), alert.freq_once_per_bar)
+
+if pcrHighSignal
+    label.new(bar_index, high, "PCR HIGH ZONE\n" + str.tostring(pcrValue, "#.##"),
+         style=label.style_label_down, color=color.new(color.green, 0), textcolor=color.white, size=size.small)
+    alert("PCR entered HIGH zone (1.50-2.00): " + str.tostring(pcrValue, "#.##"), alert.freq_once_per_bar)
+
+// ---------------------------------------------------------------------------
+// Background shade during the opening-range build window (visual aid only)
+// ---------------------------------------------------------------------------
+bgcolor(inORSession ? color.new(color.gray, 85) : na, title="Opening Range Window")
+
+// ============================================================================
+// REVERSAL / CHANGE OF CHARACTER — breaks of the most recent "30-min" (last
+// 2 bars) range, but now classified against the PREVAILING TREND direction:
+//   - break in the SAME direction as the current trend  -> CONTINUATION
+//   - break in the OPPOSITE direction (change of character) -> REVERSAL,
+//     and the trend direction flips to the new one.
+// Symmetric for both up and down. Fully separate from CE/PE/SUPER above.
+// ============================================================================
+showReversal = input.bool(true, "Show Reversal/CHOCH signals", group="Reversal (rolling range)")
+
+var string trendDir         = ""      // "" = no trend established yet, else "up" or "down"
+var bool   aboveRangeActive = false
+var bool   belowRangeActive = false
+
+candHigh = math.max(high[1], high[2])   // rolling "30-min" range from the most recent 2 bars
+candLow  = math.min(low[1], low[2])
+
+buyBreakRaw  = showReversal and barstate.isconfirmed and close > candHigh and isBullish and bodyRatio >= bodyRatioThreshold
+sellBreakRaw = showReversal and barstate.isconfirmed and close < candLow  and isBearish and bodyRatio >= bodyRatioThreshold
+
+buySignal  = buyBreakRaw  and not aboveRangeActive
+sellSignal = sellBreakRaw and not belowRangeActive
+
+if buySignal
+    aboveRangeActive := true
+    belowRangeActive := false
+if sellSignal
+    belowRangeActive := true
+    aboveRangeActive := false
+
+// Reset when price pulls back inside the current candidate range, so the next fresh push can fire again
+if aboveRangeActive and close < candHigh
+    aboveRangeActive := false
+if belowRangeActive and close > candLow
+    belowRangeActive := false
+
+buyIsReversal  = buySignal  and trendDir != "up"
+buyIsContinue  = buySignal  and trendDir == "up"
+sellIsReversal = sellSignal and trendDir != "down"
+sellIsContinue = sellSignal and trendDir == "down"
+
+if buySignal
+    trendDir := "up"
+if sellSignal
+    trendDir := "down"
+
+plotshape(buyIsReversal, title="Reversal BUY (CHOCH)", style=shape.triangleup, location=location.belowbar,
+     color=color.new(color.blue, 0), size=size.tiny, text="REV BUY")
+plotshape(buyIsContinue, title="Buy Continuation", style=shape.triangleup, location=location.belowbar,
+     color=color.new(color.teal, 0), size=size.tiny, text="BUY CONT")
+
+plotshape(sellIsReversal, title="Reversal SELL (CHOCH)", style=shape.triangledown, location=location.abovebar,
+     color=color.new(color.orange, 0), size=size.tiny, text="REV SELL")
+plotshape(sellIsContinue, title="Sell Continuation", style=shape.triangledown, location=location.abovebar,
+     color=color.new(color.maroon, 0), size=size.tiny, text="SELL CONT")
+
+if buyIsReversal
+    label.new(bar_index, low, "🔄 REVERSAL BUY @ " + str.tostring(candHigh, "#.##"),
+         style=label.style_label_up, color=color.new(color.blue, 0), textcolor=color.white, size=size.tiny)
+if buyIsContinue
+    label.new(bar_index, low, "▲ BUY CONT @ " + str.tostring(candHigh, "#.##"),
+         style=label.style_label_up, color=color.new(color.teal, 0), textcolor=color.white, size=size.tiny)
+if sellIsReversal
+    label.new(bar_index, high, "🔄 REVERSAL SELL @ " + str.tostring(candLow, "#.##"),
+         style=label.style_label_down, color=color.new(color.orange, 0), textcolor=color.white, size=size.tiny)
+if sellIsContinue
+    label.new(bar_index, high, "▼ SELL CONT @ " + str.tostring(candLow, "#.##"),
+         style=label.style_label_down, color=color.new(color.maroon, 0), textcolor=color.white, size=size.tiny)
+
+// ============================================================================
+// GAP TRACKER — detects unfilled price gaps, marks them with a purple zone,
+// counts how many times price re-tests that zone, and flags BUY GAP / SELL
+// GAP only on the 3rd-4th test (per your rule: tests 1-2 rarely fill, 3-4
+// much more likely to). Once a candle actually closes inside the gap zone,
+// it's marked filled and flips into a support (up-gap, green) or resistance
+// (down-gap, red) zone going forward. Fully independent of the OR/VIX logic above.
+// ============================================================================
+showGaps        = input.bool(true, "Show gap tracker", group="Gap Tracker")
+gapMinPoints     = input.float(15.0, "Minimum gap size (points) to track", group="Gap Tracker")
+gapTestFrom      = input.int(3, "Flag BUY/SELL GAP starting at test #", minval=1, group="Gap Tracker")
+gapTestTo        = input.int(4, "...through test #", minval=1, group="Gap Tracker")
+maxTrackedGaps   = input.int(25, "Max gaps tracked at once", minval=5, group="Gap Tracker")
+gapAheadDistance = input.float(25.0, "GAP AHEAD alert when price is within N points of an unfilled gap", minval=1, group="Gap Tracker")
+keepFilledGapLine = input.bool(false, "Keep gap line visible after it fills (unchecked = line disappears once filled)", group="Gap Tracker")
+
+var array<float>  gapTop        = array.new_float(0)
+var array<float>  gapBot        = array.new_float(0)
+var array<string> gapDir        = array.new_string(0)   // "up" (fills as support) or "down" (fills as resistance)
+var array<bool>   gapFilled     = array.new_bool(0)
+var array<int>    gapTests      = array.new_int(0)
+var array<bool>   gapTouching   = array.new_bool(0)
+var array<bool>   gapApproached = array.new_bool(0)   // one-shot flag for the "GAP AHEAD" heads-up
+var array<line>   gapLine       = array.new_line(0)   // one clean line per gap, at the key support/resistance level
+
+gapUpNow   = showGaps and barstate.isconfirmed and (low - high[1]) > gapMinPoints
+gapDownNow = showGaps and barstate.isconfirmed and (low[1] - high) > gapMinPoints
+
+f_trimOldestGap() =>
+    if array.size(gapTop) > maxTrackedGaps
+        line.delete(array.shift(gapLine))
+        array.shift(gapTop)
+        array.shift(gapBot)
+        array.shift(gapDir)
+        array.shift(gapFilled)
+        array.shift(gapTests)
+        array.shift(gapTouching)
+        array.shift(gapApproached)
+
+if gapUpNow
+    array.push(gapTop, low)
+    array.push(gapBot, high[1])
+    array.push(gapDir, "up")
+    array.push(gapFilled, false)
+    array.push(gapTests, 0)
+    array.push(gapTouching, false)
+    array.push(gapApproached, false)
+    array.push(gapLine, line.new(bar_index - 1, high[1], bar_index, high[1], extend=extend.right,
+         color=color.new(color.purple, 0), width=1, style=line.style_dashed))
+    f_trimOldestGap()
+
+if gapDownNow
+    array.push(gapTop, low[1])
+    array.push(gapBot, high)
+    array.push(gapDir, "down")
+    array.push(gapFilled, false)
+    array.push(gapTests, 0)
+    array.push(gapTouching, false)
+    array.push(gapApproached, false)
+    array.push(gapLine, line.new(bar_index - 1, low[1], bar_index, low[1], extend=extend.right,
+         color=color.new(color.purple, 0), width=1, style=line.style_dashed))
+    f_trimOldestGap()
+
+// Walk every tracked gap each confirmed bar: heads-up alert + fill check (line disappears once filled)
+if showGaps and barstate.isconfirmed and array.size(gapTop) > 0
+    for i = 0 to array.size(gapTop) - 1
+        gTop      = array.get(gapTop, i)
+        gBot      = array.get(gapBot, i)
+        already   = array.get(gapFilled, i)
+        gLineRef  = array.get(gapLine, i)
+        gDirI     = array.get(gapDir, i)
+        if not already
+            filledNow   = gDirI == "up" ? (low <= gBot) : (high >= gTop)
+            touchingNow = high >= gBot and low <= gTop
+
+            // ---- THE ONE ALERT: fires once as price nears any unfilled gap, before it reaches it ----
+            distToGap = close > gTop ? close - gTop : (close < gBot ? gBot - close : 0.0)
+            nearNow   = not touchingNow and distToGap > 0 and distToGap <= gapAheadDistance
+            alreadyApproached = array.get(gapApproached, i)
+            if nearNow and not alreadyApproached
+                array.set(gapApproached, i, true)
+                aheadTxt = "⚠ GAP AHEAD\n" + (gDirI == "up" ? "Support @ " : "Resistance @ ") + str.tostring(gDirI == "up" ? gBot : gTop, "#.##")
+                label.new(bar_index, close, aheadTxt, style=label.style_label_left,
+                     color=color.new(color.purple, 0), textcolor=color.white, size=size.small)
+                alert("NIFTY GAP AHEAD (" + gDirI + ") near " + str.tostring(gDirI == "up" ? gBot : gTop, "#.##"), alert.freq_once_per_bar)
+            if not nearNow and not touchingNow
+                array.set(gapApproached, i, false)   // reset so it can re-fire if price pulls away and comes back
+
+            if filledNow
+                array.set(gapFilled, i, true)
+                if keepFilledGapLine
+                    supportFill = gDirI == "up"
+                    line.set_color(gLineRef, color.new(supportFill ? color.green : color.red, 0))
+                    line.set_width(gLineRef, 2)
+                else
+                    line.delete(gLineRef)
+
+// ============================================================================
+// PREVIOUS DAY CLOSE S/R + 2-CLOSE BREAKOUT  (added — brought over as-is from
+// your 2nd script)
+// Rule:
+//   - Previous day's closing acts as a strong level. If price trades ABOVE
+//     it, that close behaves as support; if BELOW, as resistance.
+//   - If the market opens between two previous-day closes and doesn't test
+//     either one, it stays range-bound between them.
+//   - If, in the same session, price first tests one of the two previous-day
+//     closes and then approaches the OTHER one without pausing to retest it,
+//     it tends to break straight through that second level -> "high breakout
+//     chances".
+// Fully independent of the OR/VIX/PCR/Reversal/Gap logic above — only reads
+// the existing `newDay` variable, doesn't touch anything else.
+// ============================================================================
+grpPDC              = "Previous Day Close S/R + Breakout"
+showPrevCloseBox    = input.bool(true, "Show prev-close info label", group=grpPDC)
+pdcAtrLen           = input.int(14, "ATR length (for PDC tolerance/buffer)", group=grpPDC)
+prevCloseTolATR     = input.float(0.15, "Prev-close TEST tolerance (x ATR)", step=0.01, group=grpPDC)
+prevCloseBrkBufATR  = input.float(0.10, "Prev-close BREAKOUT buffer (x ATR)", step=0.01, group=grpPDC)
+showPrevCloseLines  = input.bool(true, "Plot prev-day / prev-prev-day close lines", group=grpPDC)
+
+atrPDC = ta.atr(pdcAtrLen)
+
+pdc1 = request.security(syminfo.tickerid, "D", close[1], lookahead=barmerge.lookahead_off) // yesterday's close
+pdc2 = request.security(syminfo.tickerid, "D", close[2], lookahead=barmerge.lookahead_off) // day-before-yesterday's close
+
+var bool testedPdc1 = false
+var bool testedPdc2 = false
+
+if newDay
+    testedPdc1 := false
+    testedPdc2 := false
+
+pcTol = na(atrPDC) ? 0.0 : prevCloseTolATR * atrPDC
+pcBuf = na(atrPDC) ? 0.0 : prevCloseBrkBufATR * atrPDC
+
+// mark a level as "tested" the first time price trades into its tolerance band today
+if not na(pdc1) and math.abs(close - pdc1) <= pcTol
+    testedPdc1 := true
+if not na(pdc2) and math.abs(close - pdc2) <= pcTol
+    testedPdc2 := true
+
+// range condition: market opened between the two prev closes and hasn't tested either yet
+inBetweenOpen = not na(pdc1) and not na(pdc2) and open < math.max(pdc1, pdc2) and open > math.min(pdc1, pdc2)
+rangeBoundToday = inBetweenOpen and not testedPdc1 and not testedPdc2
+
+// breakout signal: the OTHER previous close gets broken (crossed with buffer)
+// after the FIRST previous close was already tested today, without the
+// second one having been tested/paused at first.
+breakoutPdc2Signal = not na(pdc2) and testedPdc1 and not testedPdc2 and (ta.crossover(close, pdc2 + pcBuf) or ta.crossunder(close, pdc2 - pcBuf))
+breakoutPdc1Signal = not na(pdc1) and testedPdc2 and not testedPdc1 and (ta.crossover(close, pdc1 + pcBuf) or ta.crossunder(close, pdc1 - pcBuf))
+
+// once broken, treat that level as "handled" so it doesn't keep re-signalling
+if breakoutPdc2Signal
+    testedPdc2 := true
+if breakoutPdc1Signal
+    testedPdc1 := true
+
+highBreakoutChances = breakoutPdc1Signal or breakoutPdc2Signal
+
+// bias of the nearest previous-day close relative to current price
+prevCloseBias = na(pdc1) ? "" : (close > pdc1 ? "Support" : close < pdc1 ? "Resistance" : "At Level")
+prevCloseDist = na(pdc1) ? na : math.abs(close - pdc1)
+
+// -- previous-day close lines --
+plot(showPrevCloseLines ? pdc1 : na, title="Prev Day Close", color=color.new(color.yellow, 0), style=plot.style_stepline, linewidth=1)
+plot(showPrevCloseLines ? pdc2 : na, title="Prev-Prev Day Close", color=color.new(color.aqua, 50), style=plot.style_stepline, linewidth=1)
+
+// -- live info label anchored to the pdc1 level, redrawn every bar so it
+//    always shows current bias / distance / range-or-breakout state --
+pcLabelColor = rangeBoundToday ? color.blue : highBreakoutChances ? color.fuchsia : (prevCloseBias == "Support" ? color.green : prevCloseBias == "Resistance" ? color.red : color.gray)
+
+pcLabelText = "Prev Close: " + (na(pdc1) ? "n/a" : str.tostring(pdc1, "#.##")) +
+  "  |  " + prevCloseBias +
+  "  |  Dist: " + (na(prevCloseDist) ? "n/a" : str.tostring(prevCloseDist, "#.##")) + " pts" +
+  (rangeBoundToday ? "  |  Range (untested)" : highBreakoutChances ? "  |  BREAKOUT" : "")
+
+var label pcLabel = na
+if showPrevCloseBox and barstate.islast
+    label.delete(pcLabel)
+    pcLabel := label.new(bar_index + 8, pdc1, text=pcLabelText,
+      style=label.style_label_left, color=color.new(pcLabelColor, 20), textcolor=color.white,
+      size=size.normal, xloc=xloc.bar_index)
+
+// -- high breakout chances markers/labels --
+plotshape(highBreakoutChances, title="High breakout chances (2 prev closings)", style=shape.flag,
+      location=location.absolute, color=color.new(color.fuchsia, 0), size=size.small, text="BRK")
+
+if showPrevCloseBox and breakoutPdc2Signal
+    label.new(bar_index, high,
+      text="High Breakout Chances\n(tested prev close #1, breaking prev close #2)\nLevel: " + str.tostring(pdc2, "#.##"),
+      style=label.style_label_down, color=color.new(color.fuchsia, 20), textcolor=color.white,
+      size=size.small, yloc=yloc.abovebar)
+
+if showPrevCloseBox and breakoutPdc1Signal
+    label.new(bar_index, low,
+      text="High Breakout Chances\n(tested prev close #2, breaking prev close #1)\nLevel: " + str.tostring(pdc1, "#.##"),
+      style=label.style_label_up, color=color.new(color.fuchsia, 20), textcolor=color.white,
+      size=size.small, yloc=yloc.belowbar)
+
+// -- previous-day close alerts --
+alertcondition(ta.crossover(close, pdc1), title="Price crossed above Prev Day Close",
+  message="{{ticker}} {{interval}}: price crossed ABOVE previous day close - now acting as support")
+alertcondition(ta.crossunder(close, pdc1), title="Price crossed below Prev Day Close",
+  message="{{ticker}} {{interval}}: price crossed BELOW previous day close - now acting as resistance")
+alertcondition(highBreakoutChances, title="High Breakout Chances (2 prev-day closings)",
+  message="{{ticker}} {{interval}}: one previous-day closing already tested today - price is breaking the OTHER previous-day closing. High breakout chances.")
+
+// ============================================================================
+// ROUND NUMBER LEVEL HIGHLIGHTER (ADD-ON — independent, doesn't touch anything above)
+// Scans price in steps of 100 around current close. If a level's last 3
+// digits match the RED list -> light red box+label. If they match the
+// GREEN list -> light green box+label. Redraws only on the latest bar.
+// ============================================================================
+grpRN = "Round Number Levels (Add-on)"
+showRoundLevels   = input.bool(true, "Show round-number level boxes", group=grpRN)
+rnRangePts        = input.int(1000, "Scan range above/below price (points)", minval=100, group=grpRN)
+rnBoxHeight       = input.float(2.0, "Box half-height (points)", minval=0.5, step=0.5, group=grpRN)
+rnBoxWidthBars    = input.int(30, "Box width (bars, each side of last bar)", minval=5, group=grpRN)
+redPatternsInput  = input.string("050,080,500,550,600,800", "RED zone EXACT 3-digit suffixes (comma sep, keep leading zero)", group=grpRN)
+greenPatternsInput= input.string("100,200,300", "GREEN zone last-3-digit patterns (comma sep)", group=grpRN)
+rnRedColor        = input.color(color.new(color.red, 70), "Red box color", group=grpRN)
+rnGreenColor      = input.color(color.new(color.green, 70), "Green box color", group=grpRN)
+
+var array<box>   rnBoxes  = array.new_box(0)
+var array<label> rnLabels = array.new_label(0)
+
+f_clearRN() =>
+    if array.size(rnBoxes) > 0
+        for i = 0 to array.size(rnBoxes) - 1
+            box.delete(array.get(rnBoxes, i))
+            label.delete(array.get(rnLabels, i))
+        array.clear(rnBoxes)
+        array.clear(rnLabels)
+
+// Digit-length aware suffix match. IMPORTANT: always type patterns as full
+// 3-digit suffixes WITH leading zero (050, 080, 550, 600, 800) — this makes
+// each pattern match ONLY that exact ending (e.g. "050" matches 23050/24050
+// but never 23150/23280/23350). Typing "50" without the zero would match
+// every hundred ending in 50 (over-matching) — always keep the leading zero.
+f_matchesList(lvl, listStr) =>
+    parts = str.split(listStr, ",")
+    matched = false
+    for i = 0 to array.size(parts) - 1
+        pStr = str.trim(array.get(parts, i))
+        p = str.tonumber(pStr)
+        if not na(p)
+            digits    = str.length(pStr)
+            divisor   = math.pow(10, digits)
+            suffixVal = lvl % divisor
+            if suffixVal == p
+                matched := true
+    matched
+
+if showRoundLevels and barstate.islast
+    f_clearRN()
+    basePrice  = close
+    startLevel = math.floor((basePrice - rnRangePts) / 10) * 10
+    endLevel   = math.ceil((basePrice + rnRangePts) / 10) * 10
+    level = startLevel
+    while level <= endLevel
+        isRed   = f_matchesList(level, redPatternsInput)
+        isGreen = not isRed and f_matchesList(level, greenPatternsInput)
+        if isRed or isGreen
+            col = isRed ? rnRedColor : rnGreenColor
+            b = box.new(bar_index - rnBoxWidthBars, level + rnBoxHeight, bar_index + rnBoxWidthBars, level - rnBoxHeight,
+                 border_color=color.new(isRed ? color.red : color.green, 0), bgcolor=col, extend=extend.right)
+            l = label.new(bar_index + rnBoxWidthBars + 2, level, str.tostring(level, "#"),
+                 style=label.style_label_left, color=color.new(color.white, 100),
+                 textcolor=isRed ? color.red : color.green, size=size.small)
+            array.push(rnBoxes, b)
+            array.push(rnLabels, l)
+        level += 10
+
+// ============================================================================
+// GROUP A — DOJI BUY / DOJI SELL  (30-min Red Doji level break, confirmed on
+// BOTH the 3-min AND 5-min close, with a minimum body-ratio close)
+// Fully independent add-on — doesn't touch any of the logic above.
+// Rule:
+//   1) On the 30-min TF, look at the candle that just closed. If its body is
+//      small (body-to-range ratio <= dojiBodyRatioMax) AND it closed red
+//      (close < open) -> mark it as a "Red Doji" and store its high/low as
+//      a breakout level.
+//   2) Wait for BOTH the 3-min AND the 5-min close to break that level with
+//      a strong body (body ratio >= dojiConfirmBodyRatioMin) in the breakout
+//      direction -> fire DojiBuy (broke the doji high) or DojiSell (broke
+//      the doji low).
+//   3) SL: DojiBuy -> doji low. DojiSell -> doji high.
+//   4) If no breakout confirms within dojiMaxWaitBars (chart-TF bars), the
+//      doji level expires and is dropped.
+// ============================================================================
+grpDoji                 = "Group A - Doji Buy/Sell (30min level)"
+showDojiSignals         = input.bool(true, "Show Doji Buy/Sell signals", group=grpDoji)
+doji30TF                = input.timeframe("30", "Doji detection timeframe", group=grpDoji)
+dojiConfirmTF1          = input.timeframe("3", "Confirmation timeframe #1", group=grpDoji)
+dojiConfirmTF2          = input.timeframe("5", "Confirmation timeframe #2", group=grpDoji)
+dojiBodyRatioMax        = input.float(0.10, "Max body-to-range ratio for a 'doji' candle", minval=0.01, maxval=0.5, step=0.01, group=grpDoji)
+dojiConfirmBodyRatioMin = input.float(0.60, "Min body-to-range ratio on BOTH confirm TFs", minval=0.1, maxval=1.0, step=0.05, group=grpDoji)
+dojiMaxWaitBars         = input.int(60, "Max chart bars to wait for confirmation before the level expires", minval=1, group=grpDoji)
+
+// -- fetch the just-closed 30-min candle (the [1] offset means "the 30-min
+//    bar before the one currently forming", i.e. the one that just closed) --
+dojiOpen30  = request.security(syminfo.tickerid, doji30TF, open[1],  lookahead=barmerge.lookahead_off)
+dojiHigh30  = request.security(syminfo.tickerid, doji30TF, high[1],  lookahead=barmerge.lookahead_off)
+dojiLow30   = request.security(syminfo.tickerid, doji30TF, low[1],   lookahead=barmerge.lookahead_off)
+dojiClose30 = request.security(syminfo.tickerid, doji30TF, close[1], lookahead=barmerge.lookahead_off)
+
+is30New = ta.change(time(doji30TF)) != 0
+
+dojiBodyRatio30 = (dojiHigh30 - dojiLow30) == 0 ? 0.0 : math.abs(dojiClose30 - dojiOpen30) / (dojiHigh30 - dojiLow30)
+isRedDoji30     = is30New and dojiBodyRatio30 <= dojiBodyRatioMax and dojiClose30 < dojiOpen30
+
+var float dojiLevelHigh   = na
+var float dojiLevelLow    = na
+var bool  dojiActive      = false
+var int   dojiBarsWaiting = 0
+var bool  dojiBuyFired    = false
+var bool  dojiSellFired   = false
+
+if isRedDoji30
+    dojiLevelHigh   := dojiHigh30
+    dojiLevelLow    := dojiLow30
+    dojiActive      := true
+    dojiBarsWaiting := 0
+    dojiBuyFired    := false
+    dojiSellFired   := false
+
+if dojiActive
+    dojiBarsWaiting += 1
+    if dojiBarsWaiting > dojiMaxWaitBars
+        dojiActive := false   // level expired, unconfirmed
+
+// -- 3-min and 5-min confirmation candles --
+dOpen3  = request.security(syminfo.tickerid, dojiConfirmTF1, open,  lookahead=barmerge.lookahead_off)
+dHigh3  = request.security(syminfo.tickerid, dojiConfirmTF1, high,  lookahead=barmerge.lookahead_off)
+dLow3   = request.security(syminfo.tickerid, dojiConfirmTF1, low,   lookahead=barmerge.lookahead_off)
+dClose3 = request.security(syminfo.tickerid, dojiConfirmTF1, close, lookahead=barmerge.lookahead_off)
+
+dOpen5  = request.security(syminfo.tickerid, dojiConfirmTF2, open,  lookahead=barmerge.lookahead_off)
+dHigh5  = request.security(syminfo.tickerid, dojiConfirmTF2, high,  lookahead=barmerge.lookahead_off)
+dLow5   = request.security(syminfo.tickerid, dojiConfirmTF2, low,   lookahead=barmerge.lookahead_off)
+dClose5 = request.security(syminfo.tickerid, dojiConfirmTF2, close, lookahead=barmerge.lookahead_off)
+
+dBody3 = (dHigh3 - dLow3) == 0 ? 0.0 : math.abs(dClose3 - dOpen3) / (dHigh3 - dLow3)
+dBody5 = (dHigh5 - dLow5) == 0 ? 0.0 : math.abs(dClose5 - dOpen5) / (dHigh5 - dLow5)
+
+dojiBuyCond  = showDojiSignals and dojiActive and not na(dojiLevelHigh) and dClose3 > dojiLevelHigh and dClose5 > dojiLevelHigh and dClose3 > dOpen3 and dClose5 > dOpen5 and dBody3 >= dojiConfirmBodyRatioMin and dBody5 >= dojiConfirmBodyRatioMin
+dojiSellCond = showDojiSignals and dojiActive and not na(dojiLevelLow)  and dClose3 < dojiLevelLow  and dClose5 < dojiLevelLow  and dClose3 < dOpen3 and dClose5 < dOpen5 and dBody3 >= dojiConfirmBodyRatioMin and dBody5 >= dojiConfirmBodyRatioMin
+
+DojiBuy  = dojiBuyCond  and not dojiBuyFired  and barstate.isconfirmed
+DojiSell = dojiSellCond and not dojiSellFired and barstate.isconfirmed
+
+dojiBuySL  = dojiLevelLow
+dojiSellSL = dojiLevelHigh
+
+if DojiBuy
+    dojiBuyFired := true
+    dojiActive   := false
+if DojiSell
+    dojiSellFired := true
+    dojiActive    := false
+
+plotshape(DojiBuy, title="DojiBuy", style=shape.triangleup, location=location.belowbar,
+     color=color.new(color.lime, 0), size=size.small, text="DOJI\nBUY")
+plotshape(DojiSell, title="DojiSell", style=shape.triangledown, location=location.abovebar,
+     color=color.new(color.maroon, 0), size=size.small, text="DOJI\nSELL")
+
+if DojiBuy
+    label.new(bar_index, low, "DojiBuy\nLevel: " + str.tostring(dojiLevelHigh, "#.##") +
+         "\nSL: " + str.tostring(dojiBuySL, "#.##"),
+         style=label.style_label_up, color=color.new(color.lime, 0), textcolor=color.black, size=size.small)
+if DojiSell
+    label.new(bar_index, high, "DojiSell\nLevel: " + str.tostring(dojiLevelLow, "#.##") +
+         "\nSL: " + str.tostring(dojiSellSL, "#.##"),
+         style=label.style_label_down, color=color.new(color.maroon, 0), textcolor=color.white, size=size.small)
+
+alertcondition(DojiBuy, title="DojiBuy", message="{{ticker}} {{interval}}: DojiBuy - 30min red doji high broken, confirmed on 3min+5min")
+alertcondition(DojiSell, title="DojiSell", message="{{ticker}} {{interval}}: DojiSell - 30min red doji low broken, confirmed on 3min+5min")
+
+// ============================================================================
+// GROUP B — DAY VOLUME BIAS BOX
+// Resets every day. Tallies volume of up-close candles (buy vol) vs
+// down-close candles (sell vol) on the CHART's own timeframe, and shows
+// which side is currently bigger via the debug table below. Purely
+// informational, doesn't fire any signals or touch anything else.
+// ============================================================================
+grpVolBias     = "Group B - Day Volume Bias"
+showVolBiasBox = input.bool(true, "Show day volume bias in debug table", group=grpVolBias)
+
+var float dayBuyVol  = 0.0
+var float daySellVol = 0.0
+
+if newDay
+    dayBuyVol  := 0.0
+    daySellVol := 0.0
+
+if barstate.isconfirmed
+    if close > open
+        dayBuyVol += volume
+    else if close < open
+        daySellVol += volume
+    // flat closes (close == open) aren't counted on either side
+
+volBiasSide  = dayBuyVol == daySellVol ? "EQUAL" : (dayBuyVol > daySellVol ? "BUY side ▲" : "SELL side ▼")
+volBiasColor = dayBuyVol == daySellVol ? color.gray : (dayBuyVol > daySellVol ? color.green : color.red)
+
+
+// ============================================================================
+// GROUP C — RED HAMMER (at support / fresh low) & RED SHOOTING STAR (at
+// resistance / fresh high), checked on BOTH the 30-min and 15-min timeframes.
+// Same shapes as your reference images (small red body, one long wick):
+//   - Red Hammer: small red body sitting near the TOP of the range, long
+//     LOWER wick, little/no upper wick -> only "considered" if it forms at
+//     an important/strong support level or a recent fresh low (i.e. market
+//     has come down into that zone).
+//   - Red Shooting Star: small red body sitting near the BOTTOM of the
+//     range, long UPPER wick, little/no lower wick -> only "considered" if
+//     it forms at an important/strong resistance level or a recent high.
+// Confirmation / entry (same style as Group A's doji confirmation):
+//   - The hammer/star's high or low becomes a level.
+//   - HammerBuy fires only when BOTH the 3-min AND the 5-min close break
+//     ABOVE the hammer's HIGH, each closing with body ratio >= 60%
+//     (hsConfirmBodyRatioMin). SL = the hammer's LOW.
+//   - StarSell fires only when BOTH the 3-min AND the 5-min close break
+//     BELOW the shooting star's LOW, each closing with body ratio >= 60%.
+//     SL = the star's HIGH.
+//   - Reuses the same 3-min/5-min confirmation candles (dOpen3/dClose3/...,
+//     dOpen5/dClose5/...) already fetched for Group A above.
+//   - If no break confirms within hsMaxWaitBars, that pattern's level
+//     expires and is dropped (same expiry idea as Group A's doji level).
+// Fully independent add-on — doesn't touch anything above.
+// ============================================================================
+
+// -- shape-ratio helpers (all as a fraction of the candle's high-low range) --
+f_bodyRatio(o, h, l, c) =>
+    (h - l) == 0 ? 0.0 : math.abs(c - o) / (h - l)
+f_upperWickRatio(o, h, l, c) =>
+    (h - l) == 0 ? 0.0 : (h - math.max(o, c)) / (h - l)
+f_lowerWickRatio(o, h, l, c) =>
+    (h - l) == 0 ? 0.0 : (math.min(o, c) - l) / (h - l)
+f_isRedHammer(o, h, l, c, bodyMax, wickMin, oppWickMax) =>
+    br = f_bodyRatio(o, h, l, c)
+    uw = f_upperWickRatio(o, h, l, c)
+    lw = f_lowerWickRatio(o, h, l, c)
+    (c < o) and (br <= bodyMax) and (lw >= wickMin) and (uw <= oppWickMax)
+f_isRedStar(o, h, l, c, bodyMax, wickMin, oppWickMax) =>
+    br = f_bodyRatio(o, h, l, c)
+    uw = f_upperWickRatio(o, h, l, c)
+    lw = f_lowerWickRatio(o, h, l, c)
+    (c < o) and (br <= bodyMax) and (uw >= wickMin) and (lw <= oppWickMax)
+f_nearAnyLevel(levelsArr, price, tol) =>
+    found = false
+    if array.size(levelsArr) > 0
+        for i = 0 to array.size(levelsArr) - 1
+            lvl = array.get(levelsArr, i)
+            if math.abs(price - lvl) <= tol
+                found := true
+    found
+
+// -- Support / Resistance zones: recent pivot highs/lows + fresh N-bar high/low --
+grpSR             = "Support/Resistance Zones (Hammer/Star filter)"
+srPivotLeftBars   = input.int(3, "Pivot left bars", minval=1, group=grpSR)
+srPivotRightBars  = input.int(3, "Pivot right bars", minval=1, group=grpSR)
+srFreshLookback   = input.int(20, "Fresh high/low lookback (bars)", minval=2, group=grpSR)
+srAtrLen          = input.int(14, "ATR length (for zone tolerance)", minval=1, group=grpSR)
+srTolATRmult      = input.float(0.5, "Near support/resistance tolerance (x ATR)", step=0.1, group=grpSR)
+srMaxLevels       = input.int(15, "Max support/resistance levels stored", minval=3, group=grpSR)
+
+atrSR = ta.atr(srAtrLen)
+srTol = na(atrSR) ? 0.0 : srTolATRmult * atrSR
+
+var array<float> supportLevels    = array.new_float(0)
+var array<float> resistanceLevels = array.new_float(0)
+
+pivLow  = ta.pivotlow(srPivotLeftBars, srPivotRightBars)
+pivHigh = ta.pivothigh(srPivotLeftBars, srPivotRightBars)
+
+if not na(pivLow)
+    array.push(supportLevels, pivLow)
+    if array.size(supportLevels) > srMaxLevels
+        array.shift(supportLevels)
+
+if not na(pivHigh)
+    array.push(resistanceLevels, pivHigh)
+    if array.size(resistanceLevels) > srMaxLevels
+        array.shift(resistanceLevels)
+
+freshLow  = low  <= ta.lowest(low, srFreshLookback)
+freshHigh = high >= ta.highest(high, srFreshLookback)
+
+nearSupport    = f_nearAnyLevel(supportLevels, close, srTol)
+nearResistance = f_nearAnyLevel(resistanceLevels, close, srTol)
+
+atSupportZone    = freshLow  or nearSupport
+atResistanceZone = freshHigh or nearResistance
+
+// -- Red Hammer / Red Shooting Star detection, 30-min and 15-min --
+grpHS             = "Group C - Red Hammer (support) / Red Shooting Star (resistance)"
+showHammerStar    = input.bool(true, "Show Hammer/Star signals", group=grpHS)
+hsTF30            = input.timeframe("30", "Pattern timeframe #1", group=grpHS)
+hsTF15            = input.timeframe("15", "Pattern timeframe #2", group=grpHS)
+hsBodyMaxRatio    = input.float(0.30, "Max body-to-range ratio", minval=0.05, maxval=0.6, step=0.05, group=grpHS)
+hsWickMinRatio    = input.float(0.55, "Min long-wick-to-range ratio", minval=0.3, maxval=0.9, step=0.05, group=grpHS)
+hsWickMaxOppRatio = input.float(0.15, "Max opposite-wick-to-range ratio", minval=0.0, maxval=0.4, step=0.05, group=grpHS)
+hsMaxWaitBars     = input.int(60, "Max chart bars to wait for high/low break before level expires", minval=1, group=grpHS)
+hsConfirmBodyRatioMin = input.float(0.60, "Min body-to-range ratio on BOTH 3min+5min confirm candles", minval=0.1, maxval=1.0, step=0.05, group=grpHS)
+
+hs30_o = request.security(syminfo.tickerid, hsTF30, open[1],  lookahead=barmerge.lookahead_off)
+hs30_h = request.security(syminfo.tickerid, hsTF30, high[1],  lookahead=barmerge.lookahead_off)
+hs30_l = request.security(syminfo.tickerid, hsTF30, low[1],   lookahead=barmerge.lookahead_off)
+hs30_c = request.security(syminfo.tickerid, hsTF30, close[1], lookahead=barmerge.lookahead_off)
+is30NewHS = ta.change(time(hsTF30)) != 0
+
+hs15_o = request.security(syminfo.tickerid, hsTF15, open[1],  lookahead=barmerge.lookahead_off)
+hs15_h = request.security(syminfo.tickerid, hsTF15, high[1],  lookahead=barmerge.lookahead_off)
+hs15_l = request.security(syminfo.tickerid, hsTF15, low[1],   lookahead=barmerge.lookahead_off)
+hs15_c = request.security(syminfo.tickerid, hsTF15, close[1], lookahead=barmerge.lookahead_off)
+is15NewHS = ta.change(time(hsTF15)) != 0
+
+isHammer30 = is30NewHS and f_isRedHammer(hs30_o, hs30_h, hs30_l, hs30_c, hsBodyMaxRatio, hsWickMinRatio, hsWickMaxOppRatio)
+isStar30   = is30NewHS and f_isRedStar(hs30_o, hs30_h, hs30_l, hs30_c, hsBodyMaxRatio, hsWickMinRatio, hsWickMaxOppRatio)
+isHammer15 = is15NewHS and f_isRedHammer(hs15_o, hs15_h, hs15_l, hs15_c, hsBodyMaxRatio, hsWickMinRatio, hsWickMaxOppRatio)
+isStar15   = is15NewHS and f_isRedStar(hs15_o, hs15_h, hs15_l, hs15_c, hsBodyMaxRatio, hsWickMinRatio, hsWickMaxOppRatio)
+
+// only "considered" if the pattern forms at a fresh low/support (hammer) or fresh high/resistance (star)
+hammer30Valid = isHammer30 and atSupportZone
+star30Valid   = isStar30   and atResistanceZone
+hammer15Valid = isHammer15 and atSupportZone
+star15Valid   = isStar15   and atResistanceZone
+
+var float h30High = na
+var float h30Low  = na
+var bool  h30Active = false
+var int   h30Wait  = 0
+var bool  h30Fired = false
+
+var float h15High = na
+var float h15Low  = na
+var bool  h15Active = false
+var int   h15Wait  = 0
+var bool  h15Fired = false
+
+var float s30High = na
+var float s30Low  = na
+var bool  s30Active = false
+var int   s30Wait  = 0
+var bool  s30Fired = false
+
+var float s15High = na
+var float s15Low  = na
+var bool  s15Active = false
+var int   s15Wait  = 0
+var bool  s15Fired = false
+
+if hammer30Valid
+    h30High   := hs30_h
+    h30Low    := hs30_l
+    h30Active := true
+    h30Wait   := 0
+    h30Fired  := false
+if hammer15Valid
+    h15High   := hs15_h
+    h15Low    := hs15_l
+    h15Active := true
+    h15Wait   := 0
+    h15Fired  := false
+if star30Valid
+    s30High   := hs30_h
+    s30Low    := hs30_l
+    s30Active := true
+    s30Wait   := 0
+    s30Fired  := false
+if star15Valid
+    s15High   := hs15_h
+    s15Low    := hs15_l
+    s15Active := true
+    s15Wait   := 0
+    s15Fired  := false
+
+if h30Active
+    h30Wait += 1
+    if h30Wait > hsMaxWaitBars
+        h30Active := false
+if h15Active
+    h15Wait += 1
+    if h15Wait > hsMaxWaitBars
+        h15Active := false
+if s30Active
+    s30Wait += 1
+    if s30Wait > hsMaxWaitBars
+        s30Active := false
+if s15Active
+    s15Wait += 1
+    if s15Wait > hsMaxWaitBars
+        s15Active := false
+
+// Confirmation: BOTH the 3min AND 5min close must break the pattern's high
+// (hammer) / low (star), each with body ratio >= hsConfirmBodyRatioMin —
+// exact same confirmation style as Group A's DojiBuy/DojiSell.
+HammerBuy30 = showHammerStar and h30Active and not h30Fired and not na(h30High) and dClose3 > h30High and dClose5 > h30High and dClose3 > dOpen3 and dClose5 > dOpen5 and dBody3 >= hsConfirmBodyRatioMin and dBody5 >= hsConfirmBodyRatioMin and barstate.isconfirmed
+HammerBuy15 = showHammerStar and h15Active and not h15Fired and not na(h15High) and dClose3 > h15High and dClose5 > h15High and dClose3 > dOpen3 and dClose5 > dOpen5 and dBody3 >= hsConfirmBodyRatioMin and dBody5 >= hsConfirmBodyRatioMin and barstate.isconfirmed
+StarSell30  = showHammerStar and s30Active and not s30Fired and not na(s30Low)  and dClose3 < s30Low  and dClose5 < s30Low  and dClose3 < dOpen3 and dClose5 < dOpen5 and dBody3 >= hsConfirmBodyRatioMin and dBody5 >= hsConfirmBodyRatioMin and barstate.isconfirmed
+StarSell15  = showHammerStar and s15Active and not s15Fired and not na(s15Low)  and dClose3 < s15Low  and dClose5 < s15Low  and dClose3 < dOpen3 and dClose5 < dOpen5 and dBody3 >= hsConfirmBodyRatioMin and dBody5 >= hsConfirmBodyRatioMin and barstate.isconfirmed
+
+if HammerBuy30
+    h30Fired  := true
+    h30Active := false
+if HammerBuy15
+    h15Fired  := true
+    h15Active := false
+if StarSell30
+    s30Fired  := true
+    s30Active := false
+if StarSell15
+    s15Fired  := true
+    s15Active := false
+
+plotshape(HammerBuy30, title="HammerBuy 30m", style=shape.triangleup, location=location.belowbar,
+     color=color.new(color.aqua, 0), size=size.small, text="HAMMER\nBUY 30")
+plotshape(HammerBuy15, title="HammerBuy 15m", style=shape.triangleup, location=location.belowbar,
+     color=color.new(color.blue, 0), size=size.small, text="HAMMER\nBUY 15")
+plotshape(StarSell30, title="StarSell 30m", style=shape.triangledown, location=location.abovebar,
+     color=color.new(color.orange, 0), size=size.small, text="STAR\nSELL 30")
+plotshape(StarSell15, title="StarSell 15m", style=shape.triangledown, location=location.abovebar,
+     color=color.new(color.red, 0), size=size.small, text="STAR\nSELL 15")
+
+if HammerBuy30
+    label.new(bar_index, low, "Red Hammer BUY (30m)\nBroke High: " + str.tostring(h30High, "#.##") +
+         "\nSL (hammer low): " + str.tostring(h30Low, "#.##"),
+         style=label.style_label_up, color=color.new(color.aqua, 0), textcolor=color.black, size=size.small)
+if HammerBuy15
+    label.new(bar_index, low, "Red Hammer BUY (15m)\nBroke High: " + str.tostring(h15High, "#.##") +
+         "\nSL (hammer low): " + str.tostring(h15Low, "#.##"),
+         style=label.style_label_up, color=color.new(color.blue, 0), textcolor=color.white, size=size.small)
+if StarSell30
+    label.new(bar_index, high, "Red Shooting Star SELL (30m)\nBroke Low: " + str.tostring(s30Low, "#.##") +
+         "\nSL (star high): " + str.tostring(s30High, "#.##"),
+         style=label.style_label_down, color=color.new(color.orange, 0), textcolor=color.black, size=size.small)
+if StarSell15
+    label.new(bar_index, high, "Red Shooting Star SELL (15m)\nBroke Low: " + str.tostring(s15Low, "#.##") +
+         "\nSL (star high): " + str.tostring(s15High, "#.##"),
+         style=label.style_label_down, color=color.new(color.red, 0), textcolor=color.white, size=size.small)
+
+alertcondition(HammerBuy30 or HammerBuy15, title="Red Hammer Buy", message="{{ticker}} {{interval}}: Red Hammer at support/fresh low - high broken, SL at hammer low")
+alertcondition(StarSell30 or StarSell15, title="Red Shooting Star Sell", message="{{ticker}} {{interval}}: Red Shooting Star at resistance/fresh high - low broken, SL at star high")
+
+
+// ============================================================================
+// GROUP D — CONFLUENCE / MEGA SIGNAL (NEW, additive only)
+// Every group above (OR breakout, Doji, Hammer/Star, Reversal-CHOCH, PDC
+// breakout) keeps firing its OWN signal exactly as before — nothing here
+// changes them. This group only WATCHES those existing signals and fires
+// ONE extra "mega" signal when ALL FIVE of the bullish (or all five of the
+// bearish) signals have happened close together in time — i.e. real
+// multi-signal confluence, not just one lone trigger.
+//
+// Bullish trackers (5): OR breakout (ceSignal), DojiBuy, Hammer breakout
+//   (30m or 15m), Reversal/CHOCH buy, PDC breakout (bullish direction).
+// Bearish trackers (5): OR breakdown (peSignal), DojiSell, Star breakdown
+//   (30m or 15m), Reversal/CHOCH sell, PDC breakout (bearish direction).
+// PCR is intentionally NOT included — it's a contrarian/mean-reversion
+// read, not a directional breakout, so mixing it in would water down a
+// "confluence of breakout signals" score. It's still shown separately.
+//
+// Each tracker remembers how many bars ago it last fired. If ALL FIVE
+// trackers on one side fired within confluenceWindowBars of each other,
+// ConfluenceBuy / ConfluenceSell fires ONCE (then waits for the alignment
+// to break and re-form before firing again).
+// ============================================================================
+grpConf              = "Group D - Confluence / Mega Signal"
+showConfluence       = input.bool(true, "Show Confluence mega-signal", group=grpConf)
+confluenceWindowBars = input.int(30, "All 5 signals must fire within this many bars of each other", minval=1, group=grpConf)
+
+// -- direction split for the PDC breakout (breakoutPdc1Signal/breakoutPdc2Signal
+//    already fired earlier in the script; here we just read which side it broke) --
+pdcBullish = (breakoutPdc1Signal and close > pdc1) or (breakoutPdc2Signal and close > pdc2)
+pdcBearish = (breakoutPdc1Signal and close < pdc1) or (breakoutPdc2Signal and close < pdc2)
+
+// -- "bars since last fired" trackers, one per bullish sub-signal --
+var int ceRecentBars       = 999999
+var int dojiBuyRecentBars  = 999999
+var int hammerRecentBars   = 999999
+var int revBuyRecentBars   = 999999
+var int pdcBullRecentBars  = 999999
+
+ceRecentBars      := ceSignal ? 0 : ceRecentBars + 1
+dojiBuyRecentBars := DojiBuy ? 0 : dojiBuyRecentBars + 1
+hammerRecentBars  := (HammerBuy30 or HammerBuy15) ? 0 : hammerRecentBars + 1
+revBuyRecentBars  := (buyIsReversal or buyIsContinue) ? 0 : revBuyRecentBars + 1
+pdcBullRecentBars := pdcBullish ? 0 : pdcBullRecentBars + 1
+
+// -- same, one per bearish sub-signal --
+var int peRecentBars       = 999999
+var int dojiSellRecentBars = 999999
+var int starRecentBars     = 999999
+var int revSellRecentBars  = 999999
+var int pdcBearRecentBars  = 999999
+
+peRecentBars       := peSignal ? 0 : peRecentBars + 1
+dojiSellRecentBars := DojiSell ? 0 : dojiSellRecentBars + 1
+starRecentBars      := (StarSell30 or StarSell15) ? 0 : starRecentBars + 1
+revSellRecentBars   := (sellIsReversal or sellIsContinue) ? 0 : revSellRecentBars + 1
+pdcBearRecentBars   := pdcBearish ? 0 : pdcBearRecentBars + 1
+
+bullScore = (ceRecentBars <= confluenceWindowBars ? 1 : 0) + (dojiBuyRecentBars <= confluenceWindowBars ? 1 : 0) +
+     (hammerRecentBars <= confluenceWindowBars ? 1 : 0) + (revBuyRecentBars <= confluenceWindowBars ? 1 : 0) +
+     (pdcBullRecentBars <= confluenceWindowBars ? 1 : 0)
+
+bearScore = (peRecentBars <= confluenceWindowBars ? 1 : 0) + (dojiSellRecentBars <= confluenceWindowBars ? 1 : 0) +
+     (starRecentBars <= confluenceWindowBars ? 1 : 0) + (revSellRecentBars <= confluenceWindowBars ? 1 : 0) +
+     (pdcBearRecentBars <= confluenceWindowBars ? 1 : 0)
+
+allBullishAligned = showConfluence and bullScore >= 5
+allBearishAligned = showConfluence and bearScore >= 5
+
+var bool confluenceBuyActive  = false
+var bool confluenceSellActive = false
+
+ConfluenceBuy  = allBullishAligned  and not confluenceBuyActive  and barstate.isconfirmed
+ConfluenceSell = allBearishAligned  and not confluenceSellActive and barstate.isconfirmed
+
+confluenceBuyActive  := allBullishAligned
+confluenceSellActive := allBearishAligned
+
+plotshape(ConfluenceBuy, title="Confluence BUY (all 5 aligned)", style=shape.labelup, location=location.belowbar,
+     color=color.new(color.yellow, 0), size=size.normal, text="⭐⭐\nMEGA\nBUY", textcolor=color.black)
+plotshape(ConfluenceSell, title="Confluence SELL (all 5 aligned)", style=shape.labeldown, location=location.abovebar,
+     color=color.new(color.black, 0), size=size.normal, text="⭐⭐\nMEGA\nSELL", textcolor=color.yellow)
+
+if ConfluenceBuy
+    label.new(bar_index, low, "⭐⭐ CONFLUENCE BUY ⭐⭐\nAll 5 bullish signals aligned within " + str.tostring(confluenceWindowBars) + " bars:\nOR breakout + DojiBuy + Hammer + Reversal/CHOCH + PDC breakout",
+         style=label.style_label_up, color=color.new(color.yellow, 0), textcolor=color.black, size=size.normal)
+if ConfluenceSell
+    label.new(bar_index, high, "⭐⭐ CONFLUENCE SELL ⭐⭐\nAll 5 bearish signals aligned within " + str.tostring(confluenceWindowBars) + " bars:\nOR breakdown + DojiSell + Star + Reversal/CHOCH + PDC breakout",
+         style=label.style_label_down, color=color.new(color.black, 0), textcolor=color.yellow, size=size.normal)
+
+alertcondition(ConfluenceBuy, title="Confluence BUY (all 5 aligned)", message="{{ticker}} {{interval}}: CONFLUENCE BUY - all 5 bullish signals (OR breakout, DojiBuy, Hammer, Reversal, PDC breakout) aligned")
+alertcondition(ConfluenceSell, title="Confluence SELL (all 5 aligned)", message="{{ticker}} {{interval}}: CONFLUENCE SELL - all 5 bearish signals (OR breakdown, DojiSell, Star, Reversal, PDC breakout) aligned")
+
+// ---------------------------------------------------------------------------
+// DEBUG TABLE — shows the live VIX stagnation math, current PCR value,
+// previous-day-close state, the active Doji level (Group A), and today's
+// volume bias (Group B), so you can tune everything against what you're
+// visually seeing instead of guessing.
+// ---------------------------------------------------------------------------
+showDebug = input.bool(true, "Show VIX/PCR debug table")
+var table dbg = table.new(position.top_right, 2, 19, border_width=1)
+if showDebug and barstate.islast
+    table.cell(dbg, 0, 0, "VIX / PCR / PDC / Doji / Vol Debug", text_color=color.white, bgcolor=color.new(color.blue, 0), text_size=size.small)
+    table.cell(dbg, 1, 0, "", bgcolor=color.new(color.blue, 0))
+    table.cell(dbg, 0, 1, "VIX LTP", text_size=size.small)
+    table.cell(dbg, 1, 1, str.tostring(vixLTP, "#.##"), text_size=size.small)
+    table.cell(dbg, 0, 2, "Recent Hi/Lo", text_size=size.small)
+    table.cell(dbg, 1, 2, str.tostring(vixHiLookback, "#.##") + " / " + str.tostring(vixLoLookback, "#.##"), text_size=size.small)
+    table.cell(dbg, 0, 3, "Range % (vs threshold)", text_size=size.small)
+    table.cell(dbg, 1, 3, str.tostring(vixRangePct, "#.#") + "% (< " + str.tostring(stagnantRangePct, "#.#") + "%?)", text_size=size.small)
+    table.cell(dbg, 0, 4, "Stagnant?", text_size=size.small)
+    table.cell(dbg, 1, 4, vixStagnant ? "YES ✅" : "NO ❌", text_color=vixStagnant ? color.green : color.red, text_size=size.small)
+    table.cell(dbg, 0, 5, "PCR", text_size=size.small)
+    table.cell(dbg, 1, 5, str.tostring(pcrValue, "#.##") + " (manual)", text_size=size.small)
+    table.cell(dbg, 0, 6, "PCR Zone", text_size=size.small)
+    pcrZoneTxt = pcrInLowZone ? "LOW (0.40-0.60)" : pcrInHighZone ? "HIGH (1.50-2.00)" : "—"
+    table.cell(dbg, 1, 6, pcrZoneTxt, text_color=pcrInLowZone ? color.red : pcrInHighZone ? color.green : color.gray, text_size=size.small)
+    table.cell(dbg, 0, 7, "Prev Close (bias)", text_size=size.small)
+    table.cell(dbg, 1, 7, (na(pdc1) ? "n/a" : str.tostring(pdc1, "#.##")) + " (" + prevCloseBias + ")", text_size=size.small)
+    table.cell(dbg, 0, 8, "PDC State", text_size=size.small)
+    pdcStateTxt = rangeBoundToday ? "Range-bound (untested)" : highBreakoutChances ? "BREAKOUT" : (testedPdc1 or testedPdc2 ? "One side tested" : "—")
+    table.cell(dbg, 1, 8, pdcStateTxt, text_color=highBreakoutChances ? color.fuchsia : color.gray, text_size=size.small)
+    table.cell(dbg, 0, 9, "Doji Level (Hi/Lo)", text_size=size.small)
+    dojiLevelTxt = dojiActive ? (str.tostring(dojiLevelHigh, "#.##") + " / " + str.tostring(dojiLevelLow, "#.##")) : "—"
+    table.cell(dbg, 1, 9, dojiLevelTxt, text_color=dojiActive ? color.orange : color.gray, text_size=size.small)
+    table.cell(dbg, 0, 10, "Doji Wait (bars)", text_size=size.small)
+    table.cell(dbg, 1, 10, dojiActive ? (str.tostring(dojiBarsWaiting) + " / " + str.tostring(dojiMaxWaitBars)) : "—", text_size=size.small)
+    table.cell(dbg, 0, 11, "Buy Vol / Sell Vol", text_size=size.small)
+    table.cell(dbg, 1, 11, str.tostring(dayBuyVol, "#") + " / " + str.tostring(daySellVol, "#"), text_size=size.small)
+    table.cell(dbg, 0, 12, "Volume Bias", text_size=size.small)
+    table.cell(dbg, 1, 12, volBiasSide, text_color=volBiasColor, text_size=size.small)
+    table.cell(dbg, 0, 13, "Support Zone?", text_size=size.small)
+    table.cell(dbg, 1, 13, atSupportZone ? "YES ✅" : "NO ❌", text_color=atSupportZone ? color.green : color.gray, text_size=size.small)
+    table.cell(dbg, 0, 14, "Resistance Zone?", text_size=size.small)
+    table.cell(dbg, 1, 14, atResistanceZone ? "YES ✅" : "NO ❌", text_color=atResistanceZone ? color.red : color.gray, text_size=size.small)
+    table.cell(dbg, 0, 15, "Hammer Active (30/15)", text_size=size.small)
+    table.cell(dbg, 1, 15, (h30Active ? "YES" : "NO") + " / " + (h15Active ? "YES" : "NO"), text_size=size.small)
+    table.cell(dbg, 0, 16, "Star Active (30/15)", text_size=size.small)
+    table.cell(dbg, 1, 16, (s30Active ? "YES" : "NO") + " / " + (s15Active ? "YES" : "NO"), text_size=size.small)
+    table.cell(dbg, 0, 17, "Confluence Score (Bull/Bear)", text_size=size.small)
+    table.cell(dbg, 1, 17, str.tostring(bullScore) + "/5  |  " + str.tostring(bearScore) + "/5", text_color=(bullScore >= 5 ? color.green : bearScore >= 5 ? color.red : color.gray), text_size=size.small)
+    table.cell(dbg, 0, 18, "Mega Signal", text_size=size.small)
+    megaTxt = confluenceBuyActive ? "BULLISH ⭐" : confluenceSellActive ? "BEARISH ⭐" : "—"
+    table.cell(dbg, 1, 18, megaTxt, text_color=confluenceBuyActive ? color.green : confluenceSellActive ? color.red : color.gray, text_size=size.small)
