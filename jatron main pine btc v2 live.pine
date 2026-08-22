@@ -1,0 +1,1937 @@
+//@version=5 
+indicator("Liquidity Sweep + Trendline Exhaustion + Fresh H/L Test — Independent Signals", overlay=true, max_labels_count=500, max_lines_count=500, max_boxes_count=500)
+
+// ============================================================
+// 5 FULLY INDEPENDENT SIGNAL GROUPS (+ add-ons)
+//   1) Liquidity Sweep + Reversal candle          -> BUY / SELL
+//   2) Trendline Exhaustion (chart-TF trendline)   -> TrendBuy / TrendSell
+//   3) Fresh High/Low Level Retest (1h)            -> Buy1 / Sell1  (fires on 1st AND 2nd test)
+//   4) Fresh Trendline Tag (1h)                    -> TLBuy / TLSell
+//   5) Multi-Touch Level Break (chart TF)          -> BreakoutHigh / BreakdownLow
+//   6) Super Buy / Super Sell (add-on)             -> SUPER BUY / SUPER SELL
+//   7) 1H/4H Support-Resistance Test Counter       -> info box
+//   8) Trendline Breakout (N-touch attempt)        -> TrendBreakUp / TrendBreakDown
+//
+// None of these groups gate or require another. Each is switched
+// on/off and tuned independently. If more than one condition is
+// true on the same bar, every matching signal fires on that bar.
+// ============================================================
+
+// ---------------- GROUP 1: Liquidity Sweep + Reversal ----------------
+grp1 = "1) Liquidity Sweep + Reversal"
+enableSweep     = input.bool(true, "Enable Sweep signals", group=grp1)
+swingLookback   = input.int(10, "Swing lookback (bars)", group=grp1)
+atrLen          = input.int(14, "ATR length", group=grp1)
+sweepBufferATR  = input.float(0.05, "Sweep buffer (x ATR)", step=0.01, group=grp1)
+maxBodyRatio    = input.float(0.35, "Max body ratio", step=0.01, group=grp1)
+minWickRatio    = input.float(0.45, "Min wick ratio", step=0.01, group=grp1)
+requireDirClose = input.bool(true, "Require directional close", group=grp1)
+requireVolDecl  = input.bool(false, "Require volume decline vs prev bar", group=grp1)
+
+// ---------------- GROUP 2: Trendline Exhaustion (independent) ----------------
+grp2 = "2) Trendline Exhaustion (chart TF)"
+enableTrend      = input.bool(true, "Enable Trendline Exhaustion signals", group=grp2)
+pivotLR          = input.int(5, "Pivot left/right bars", group=grp2)
+touchTolATR      = input.float(0.25, "Touch tolerance (x ATR)", step=0.01, group=grp2)
+minPriorTouches  = input.int(2, "Min rejections required to fire", group=grp2)
+
+// ---------------- GROUP 3: Fresh High/Low Level Retest (1h + 4h) ----------------
+grp3 = "3) Fresh High/Low Level Retest (1h)"
+enableFreshLevel     = input.bool(true, "Enable Buy1 / Sell1 (level retest) signals", group=grp3)
+freshTF              = input.timeframe("60", "Fresh High/Low timeframe", group=grp3)
+freshPivotLR         = input.int(5, "Fresh pivot left/right bars (in 1h bars)", group=grp3)
+freshTouchTolATR     = input.float(0.25, "Fresh level touch tolerance (x 1h ATR)", step=0.01, group=grp3)
+maxRetestFireCount   = input.int(2, "Fire Buy1/Sell1 up to test #", group=grp3, minval=1)
+freshBreakTestCount  = input.int(3, "Test # at which level is considered exhausted", group=grp3, minval=2)
+freshTF4h            = input.timeframe("240", "Fresh High/Low timeframe #2 (for the box)", group=grp3)
+freshPivotLR4h       = input.int(5, "Fresh pivot left/right bars (in 4h bars)", group=grp3)
+freshTouchTolATR4h   = input.float(0.25, "Fresh level touch tolerance (x 4h ATR)", step=0.01, group=grp3)
+freshTF15            = input.timeframe("90", "Fresh High/Low timeframe #3 (1.5h, for the box)", group=grp3)
+freshPivotLR15       = input.int(5, "Fresh pivot left/right bars (in 1.5h bars)", group=grp3)
+freshTouchTolATR15   = input.float(0.25, "Fresh level touch tolerance (x 1.5h ATR)", step=0.01, group=grp3)
+showFreshLevelBox    = input.bool(true, "Show Fresh High/Low table (1h + 1.5h + 4h, current + still-valid prev level)", group=grp3)
+showFreshZoneBoxes   = input.bool(true, "Show Fresh High/Low ZONE boxes on chart (1h + 4h, green=low red=high)", group=grp3)
+freshZoneBoxOpacity  = input.int(85, "Zone box fill transparency (0=solid, 100=invisible)", group=grp3, minval=0, maxval=100)
+
+// ---------------- GROUP 4: Fresh Trendline Tag (1h) ----------------
+grp4 = "4) Fresh Trendline Tag (1h)"
+enableFreshTrend = input.bool(true, "Enable TLBuy / TLSell (fresh trendline tag) signals", group=grp4)
+
+// ---------------- GROUP 5: Multi-Touch Level Break (chart TF) ----------------
+grp7 = "5) Multi-Touch Level Break (chart TF)"
+enableLevelBreak     = input.bool(true, "Enable BreakoutHigh / BreakdownLow signals", group=grp7)
+lvlPivotLR            = input.int(5, "Level pivot left/right bars", group=grp7)
+levelTolATR           = input.float(0.25, "Level cluster tolerance (x ATR)", step=0.01, group=grp7)
+minLevelTouches       = input.int(3, "Min touches required before a break counts", group=grp7, minval=1)
+breakoutBufferATR     = input.float(0.10, "Close buffer beyond level (x ATR)", step=0.01, group=grp7)
+breakoutBodyRatioMin  = input.float(0.60, "Min body-close ratio for valid break", step=0.01, group=grp7)
+
+// ---------------- Sweep Validity Check (vs a recent breakout) ----------------
+grp8 = "Sweep Validity Check (vs recent breakout)"
+enableSweepValidityCheck = input.bool(true, "Flag opposite-direction sweep near a recent breakout (orange)", group=grp8)
+sweepInvalidWindow       = input.int(10, "Bars after breakout to flag opposite sweep", group=grp8, minval=1)
+
+// ---------------- Debug / Diagnostics ----------------
+grp9 = "Debug / Diagnostics"
+showDebugTable = input.bool(true, "Show live Fresh High/Low test-count table", group=grp9)
+
+// ---------------- SL / TP (info only — optional filter, OFF by default) ----------------
+grp5 = "SL / TP (info only)"
+useSLTPFilter = input.bool(false, "Also filter Sweep signals by SL distance", group=grp5)
+slBufferPts   = input.float(50, "SL buffer", group=grp5)
+minSLPts      = input.float(150, "Min SL distance", group=grp5)
+maxSLPts      = input.float(600, "Max SL distance", group=grp5)
+tp1Pts        = input.float(2000, "TP1 distance", group=grp5)
+tp2Pts        = input.float(3000, "TP2 distance", group=grp5)
+
+// ---------------- Display ----------------
+grp6 = "Display"
+showLabels = input.bool(true, "Show signal detail labels", group=grp6)
+showLevels = input.bool(true, "Draw SL/TP lines on Sweep signal", group=grp6)
+
+// ---------------- GROUP 6: Super Buy / Super Sell (Sniper Liquidity Entry) — ADD-ON ----------------
+grp10 = "6) Super Buy / Super Sell (Liquidity Sweep + Zone + Strong Confirmation)"
+enableSuper              = input.bool(true, "Enable Super Buy/Sell signals", group=grp10)
+superZoneTolATR          = input.float(0.35, "Zone proximity tolerance (x ATR)", step=0.01, group=grp10)
+superConfirmBars         = input.int(3, "Max bars after sweep to get confirmation candle", group=grp10, minval=1)
+superMinBodyRatio        = input.float(0.55, "Min body ratio for confirmation candle", step=0.01, group=grp10)
+superMinConfluence       = input.int(2, "Min confluence count needed (sweep/trend/level/TL)", group=grp10, minval=1)
+superConfluenceLookback  = input.int(3, "Confluence lookback bars", group=grp10, minval=1)
+superStrictMode          = input.bool(false, "Strict Mode (fewer, higher-quality Super Buy/Sell — OFF = old behaviour unchanged)", group=grp10)
+superStrictZoneTolATR    = input.float(0.15, "Strict: zone proximity tolerance (x ATR)", step=0.01, group=grp10)
+superStrictMinBodyRatio  = input.float(0.65, "Strict: min body ratio for confirmation candle", step=0.01, group=grp10)
+superStrictMinConfluence = input.int(3, "Strict: min confluence count needed", group=grp10, minval=1)
+superStrictFreshOnly     = input.bool(true, "Strict: zone must be an untested Fresh High/Low (1H), not just any level", group=grp10)
+
+// ---------------- GROUP 7: 1H / 4H Support-Resistance Test Counter Box — ADD-ON ----------------
+grp11 = "7) 1H/4H Support-Resistance Test Counter"
+showSRBox   = input.bool(true, "Show 1H/4H S/R test-count box", group=grp11)
+srPivotLR   = input.int(5, "S/R pivot left/right bars (in respective TF)", group=grp11)
+srTolATR    = input.float(0.25, "S/R touch tolerance (x TF ATR)", step=0.01, group=grp11)
+
+// ---------------- GROUP 8: Trendline Breakout (Resistance) + Support Bounce Buy (Ascending) ----------------
+grp12 = "8) Trendline Breakout (Resistance) + Support Bounce Buy (Ascending)"
+enableTrendBreak       = input.bool(true, "Enable TrendBreakUp / SupportBuy signals", group=grp12)
+trendBreakMinTouchesRes = input.int(3, "Resistance (descending) line: min prior tests before breakUP counts (3 = fires from 3rd test onward)", group=grp12, minval=1)
+trendBreakBodyRatioMin = input.float(0.55, "Min body ratio for valid resistance breakout candle", step=0.01, group=grp12)
+trendBreakBufferATR    = input.float(0.10, "Close buffer beyond trendline (x ATR)", step=0.01, group=grp12)
+supportBuyMaxTestCount = input.int(2, "Support (ascending) line: fire BUY on every test up to this test # (1 = only 1st test, 2 = both 1st and 2nd)", group=grp12, minval=1)
+
+// ---------------- GROUP 10: Hammer / Shooting Star MTF Breakout (HamBuy / StarSell) — ADD-ON ----------------
+grp14 = "10) Hammer / Shooting Star MTF Breakout (HamBuy / StarSell)"
+enableHammerStrategy   = input.bool(true, "Enable HamBuy / StarSell signals", group=grp14)
+hamTF1                 = input.timeframe("15", "Pattern timeframe #1", group=grp14)
+hamTF2                 = input.timeframe("30", "Pattern timeframe #2", group=grp14)
+hamMaxBodyRatio        = input.float(0.35, "Max body ratio (Hammer/Star candle)", step=0.01, group=grp14)
+hamMinWickRatio        = input.float(0.55, "Min dominant-wick ratio (Hammer/Star candle)", step=0.01, group=grp14)
+hamMaxOppWickRatio     = input.float(0.15, "Max opposite-wick ratio (Hammer/Star candle)", step=0.01, group=grp14)
+hamContextLookback     = input.int(10, "Context lookback (bars, on pattern TF) — must be fresh local low/high", group=grp14)
+hamConfirmTF1          = input.timeframe("3", "Confirmation timeframe #1", group=grp14)
+hamConfirmTF2          = input.timeframe("5", "Confirmation timeframe #2", group=grp14)
+hamConfirmBodyRatio    = input.float(0.60, "Min body-close ratio required on BOTH confirmation timeframes", step=0.01, group=grp14)
+hamMaxWaitBars         = input.int(60, "Max chart bars to wait for the breakout before the pattern expires", group=grp14, minval=1)
+
+// ---------------- GROUP 11 (ADD-ON): Doji MTF Breakout (1.5H / 4H fresh level + LTF confirmation) ----------------
+grp15 = "11) Doji MTF Breakout (1.5H/4H fresh level break + LTF confirmation)"
+enableDojiMTF        = input.bool(true, "Enable DojiBuy / DojiSell signals", group=grp15)
+dojiMaxBodyRatio     = input.float(0.10, "Max body ratio to qualify as Doji", step=0.01, group=grp15)
+dojiConfirmTF15      = input.timeframe("30", "Confirmation TF for 1.5H doji break", group=grp15)
+dojiConfirmTF4h      = input.timeframe("60", "Confirmation TF for 4H doji break", group=grp15)
+dojiConfirmBodyRatio = input.float(0.60, "Min body-close ratio required on confirmation TF", step=0.01, group=grp15)
+dojiMaxWaitBars      = input.int(60, "Max chart bars to wait for confirmation before the doji setup expires", group=grp15, minval=1)
+
+// ---------------- GROUP D (ADD-ON): Confluence / MEGA BUY / MEGA SELL (weighted score across every group above) ----------------
+grpD = "D) Confluence / MEGA BUY-SELL (weighted score)"
+enableMega            = input.bool(true, "Enable MEGA BUY / MEGA SELL confluence signal", group=grpD)
+megaLookback          = input.int(3, "Confluence lookback (bars) — how far back to count signals together", group=grpD, minval=1)
+megaMinScore          = input.float(5.0, "Min weighted score required to fire a MEGA signal", step=0.5, group=grpD)
+wSweep                = input.float(1.0, "Weight: Sweep (BUY/SELL)", step=0.5, group=grpD)
+wGrabSweep            = input.float(1.0, "Weight: Multi-bar Grab (BuySweep/SellSweep)", step=0.5, group=grpD)
+wTrendExh             = input.float(1.0, "Weight: Trendline Exhaustion (TrendBuy/TrendSell)", step=0.5, group=grpD)
+wTrendBreak           = input.float(1.5, "Weight: Trendline Breakout / Support Bounce", step=0.5, group=grpD)
+wLevelBreak           = input.float(1.5, "Weight: Multi-Touch Level Break", step=0.5, group=grpD)
+wFreshRetest          = input.float(1.0, "Weight: Fresh High/Low Retest (Buy1/Sell1)", step=0.5, group=grpD)
+wFreshTL              = input.float(1.0, "Weight: Fresh Trendline Tag (TLBuy/TLSell)", step=0.5, group=grpD)
+wSuper                = input.float(2.0, "Weight: Super Buy/Sell", step=0.5, group=grpD)
+wHamStar              = input.float(1.5, "Weight: Hammer/Star MTF Breakout", step=0.5, group=grpD)
+wDojiMTF              = input.float(1.5, "Weight: Doji MTF Breakout (Group 11)", step=0.5, group=grpD)
+showMegaScoreLabel    = input.bool(true, "Show opposite-side score too, on the MEGA signal label", group=grpD)
+
+// ---------------- GROUP 12 (ADD-ON): Daily Volume Bias Box (Buy Volume vs Sell Volume for the day) ----------------
+grp16 = "12) Daily Volume Bias Box (Buy Volume vs Sell Volume)"
+showVolumeBox   = input.bool(true, "Show daily Buy/Sell volume bias box", group=grp16)
+volBoxPosition  = input.string("bottom_left", "Volume box position", options=["bottom_left", "bottom_right", "top_left", "top_right"], group=grp16)
+
+// ============================================================
+// Core calcs (shared inputs, no cross-dependency between groups)
+// ============================================================
+atr = ta.atr(atrLen)
+
+priorSwingLow  = ta.lowest(low, swingLookback)[1]
+priorSwingHigh = ta.highest(high, swingLookback)[1]
+
+rng   = high - low
+body  = math.abs(close - open)
+bodyRatio = rng > 0 ? body / rng : na
+lowerWick = math.min(open, close) - low
+upperWick = high - math.max(open, close)
+lowerWickRatio = rng > 0 ? lowerWick / rng : na
+upperWickRatio = rng > 0 ? upperWick / rng : na
+volDeclining = volume < volume[1]
+
+// ============================================================
+// GROUP 9 — Multi-Bar Liquidity Sweep / Grab (BuySweep / SellSweep) — ADD-ON, independent
+// (does not read from or modify any other group; added below core calcs only)
+// ============================================================
+grp13 = "9) Multi-Bar Liquidity Sweep / Grab (BuySweep / SellSweep)"
+enableGrabSweep      = input.bool(true,  "Enable BuySweep / SellSweep (multi-bar grab) signals", group=grp13)
+grabSwingLookback    = input.int(10,     "Swing lookback for grab (bars)", group=grp13)
+grabBufferATR        = input.float(0.05, "Sweep buffer beyond swing (x ATR)", step=0.01, group=grp13)
+grabConfirmBars      = input.int(5,      "Max bars to confirm reversal after the sweep", group=grp13, minval=1)
+grabMinBodyRatio     = input.float(0.50, "Min body ratio for the confirmation candle", step=0.01, group=grp13)
+grabRequireCloseBack = input.bool(true,  "Require close back beyond the swept level to confirm", group=grp13)
+grabOneShot          = input.bool(true,  "Fire only once per sweep (disarm after signal)", group=grp13)
+
+grabSwingLow  = ta.lowest(low, grabSwingLookback)[1]
+grabSwingHigh = ta.highest(high, grabSwingLookback)[1]
+
+grabSweptLow  = not na(grabSwingLow)  and not na(atr) and low  < (grabSwingLow  - grabBufferATR * atr)
+grabSweptHigh = not na(grabSwingHigh) and not na(atr) and high > (grabSwingHigh + grabBufferATR * atr)
+
+var float grabLowLevel  = na
+var int   grabLowBar    = na
+var bool  grabLowArmed  = false
+
+var float grabHighLevel = na
+var int   grabHighBar   = na
+var bool  grabHighArmed = false
+
+if grabSweptLow
+    grabLowLevel := grabSwingLow
+    grabLowBar   := bar_index
+    grabLowArmed := true
+
+if grabSweptHigh
+    grabHighLevel := grabSwingHigh
+    grabHighBar   := bar_index
+    grabHighArmed := true
+
+barsSinceGrabLow  = na(grabLowBar)  ? na : bar_index - grabLowBar
+barsSinceGrabHigh = na(grabHighBar) ? na : bar_index - grabHighBar
+
+grabConfirmBull = not na(bodyRatio) and bodyRatio >= grabMinBodyRatio and close > open and
+     (not grabRequireCloseBack or close > grabLowLevel)
+grabConfirmBear = not na(bodyRatio) and bodyRatio >= grabMinBodyRatio and close < open and
+     (not grabRequireCloseBack or close < grabHighLevel)
+
+buySweepSignal  = enableGrabSweep and grabLowArmed  and not na(barsSinceGrabLow)  and barsSinceGrabLow  <= grabConfirmBars and grabConfirmBull
+sellSweepSignal = enableGrabSweep and grabHighArmed and not na(barsSinceGrabHigh) and barsSinceGrabHigh <= grabConfirmBars and grabConfirmBear
+
+if buySweepSignal and grabOneShot
+    grabLowArmed := false
+if sellSweepSignal and grabOneShot
+    grabHighArmed := false
+
+if grabLowArmed and not na(barsSinceGrabLow) and barsSinceGrabLow > grabConfirmBars
+    grabLowArmed := false
+if grabHighArmed and not na(barsSinceGrabHigh) and barsSinceGrabHigh > grabConfirmBars
+    grabHighArmed := false
+
+// ============================================================
+// GROUP 1 — Liquidity Sweep + Reversal (independent)
+// ============================================================
+isSweepLow = not na(priorSwingLow) and not na(atr) and low < (priorSwingLow - sweepBufferATR * atr)
+isReversalUp = not na(bodyRatio) and bodyRatio <= maxBodyRatio and
+               lowerWickRatio >= minWickRatio and
+               (requireDirClose ? close > open : true)
+sweepBuyCore = isSweepLow and isReversalUp and (not requireVolDecl or volDeclining)
+
+isSweepHigh = not na(priorSwingHigh) and not na(atr) and high > (priorSwingHigh + sweepBufferATR * atr)
+isReversalDown = not na(bodyRatio) and bodyRatio <= maxBodyRatio and
+                 upperWickRatio >= minWickRatio and
+                 (requireDirClose ? close < open : true)
+sweepSellCore = isSweepHigh and isReversalDown and (not requireVolDecl or volDeclining)
+
+buySL   = low - slBufferPts
+buyDist = close - buySL
+buyTP1  = close + tp1Pts
+buyTP2  = close + tp2Pts
+
+sellSL   = high + slBufferPts
+sellDist = sellSL - close
+sellTP1  = close - tp1Pts
+sellTP2  = close - tp2Pts
+
+sltpOkBuy  = not useSLTPFilter or (buyDist  >= minSLPts and buyDist  <= maxSLPts)
+sltpOkSell = not useSLTPFilter or (sellDist >= minSLPts and sellDist <= maxSLPts)
+
+buySignal  = enableSweep and sweepBuyCore  and sltpOkBuy
+sellSignal = enableSweep and sweepSellCore and sltpOkSell
+
+// ============================================================
+// GROUP 2 — Trendline Exhaustion (chart-TF, independent of Group 1)
+// ============================================================
+var float descP1Price = na
+var int   descP1Bar   = na
+var float descP2Price = na
+var int   descP2Bar   = na
+var float descSlope   = na
+var float descIntercept = na
+var int   descTouchCount = 0
+var bool  descInTouch    = false
+
+var float ascP1Price = na
+var int   ascP1Bar   = na
+var float ascP2Price = na
+var int   ascP2Bar   = na
+var float ascSlope   = na
+var float ascIntercept = na
+var int   ascTouchCount = 0
+var bool  ascInTouch    = false
+
+var int  breakDescTouchCount = 0
+var bool breakDescInTouch    = false
+var int  breakAscTouchCount  = 0
+var bool breakAscInTouch     = false
+
+pivHigh = ta.pivothigh(pivotLR, pivotLR)
+pivLow  = ta.pivotlow(pivotLR, pivotLR)
+
+if not na(pivHigh)
+    pPrice = pivHigh
+    pBar   = bar_index - pivotLR
+    isNewExtreme = na(descP2Price) or pPrice < descP2Price
+    if isNewExtreme
+        descP1Price := descP2Price
+        descP1Bar   := descP2Bar
+        descP2Price := pPrice
+        descP2Bar   := pBar
+        if not na(descP1Price)
+            descSlope     := (descP2Price - descP1Price) / (descP2Bar - descP1Bar)
+            descIntercept := descP2Price - descSlope * descP2Bar
+            descTouchCount := 0
+            descInTouch    := false
+            breakDescTouchCount := 0
+            breakDescInTouch    := false
+
+if not na(pivLow)
+    pPrice = pivLow
+    pBar   = bar_index - pivotLR
+    isNewExtreme = na(ascP2Price) or pPrice > ascP2Price
+    if isNewExtreme
+        ascP1Price := ascP2Price
+        ascP1Bar   := ascP2Bar
+        ascP2Price := pPrice
+        ascP2Bar   := pBar
+        if not na(ascP1Price)
+            ascSlope     := (ascP2Price - ascP1Price) / (ascP2Bar - ascP1Bar)
+            ascIntercept := ascP2Price - ascSlope * ascP2Bar
+            ascTouchCount := 0
+            ascInTouch    := false
+            breakAscTouchCount := 0
+            breakAscInTouch    := false
+
+descVal = na(descSlope) ? na : descIntercept + descSlope * bar_index
+ascVal  = na(ascSlope)  ? na : ascIntercept  + ascSlope  * bar_index
+
+trendSellSignal = false
+trendBuySignal  = false
+
+if not na(descVal) and not na(atr)
+    nearDesc = math.abs(high - descVal) <= touchTolATR * atr
+    rejectedDesc = nearDesc and close < descVal
+    if rejectedDesc and not descInTouch
+        descTouchCount += 1
+        descInTouch := true
+        if enableTrend and descTouchCount >= minPriorTouches
+            trendSellSignal := true
+    if not nearDesc
+        descInTouch := false
+
+if not na(ascVal) and not na(atr)
+    nearAsc = math.abs(low - ascVal) <= touchTolATR * atr
+    rejectedAsc = nearAsc and close > ascVal
+    if rejectedAsc and not ascInTouch
+        ascTouchCount += 1
+        ascInTouch := true
+        if enableTrend and ascTouchCount >= minPriorTouches
+            trendBuySignal := true
+    if not nearAsc
+        ascInTouch := false
+
+// ============================================================
+// GROUP 8 — Trendline Breakout (Resistance) + Support Bounce Buy (Ascending)
+// ============================================================
+var bool trendBreakUpArmed   = true
+
+if not na(descVal) and not na(atr)
+    nearDescBreak     = math.abs(high - descVal) <= touchTolATR * atr
+    rejectedDescBreak = nearDescBreak and close < descVal
+    if rejectedDescBreak and not breakDescInTouch
+        breakDescTouchCount += 1
+        breakDescInTouch := true
+    if not nearDescBreak
+        breakDescInTouch := false
+
+supportBuySignal = false
+var int supportBuyTestNum = 0
+
+if not na(ascVal) and not na(atr)
+    nearAscBreak     = math.abs(low - ascVal) <= touchTolATR * atr
+    bounceAscSupport = nearAscBreak and close > ascVal
+    if bounceAscSupport and not breakAscInTouch
+        breakAscTouchCount += 1
+        breakAscInTouch := true
+        supportBuyTestNum := breakAscTouchCount
+        if enableTrendBreak and breakAscTouchCount <= supportBuyMaxTestCount
+            supportBuySignal := true
+    if not nearAscBreak
+        breakAscInTouch := false
+
+var int trendBreakUpTestNum = 0
+
+trendBreakUpRaw = enableTrendBreak and not na(descVal) and not na(atr) and
+                   breakDescTouchCount >= trendBreakMinTouchesRes and
+                   close > descVal + trendBreakBufferATR * atr and
+                   bodyRatio >= trendBreakBodyRatioMin and close > open
+
+trendBreakUp = trendBreakUpRaw and trendBreakUpArmed
+
+if trendBreakUp
+    trendBreakUpTestNum := breakDescTouchCount
+    trendBreakUpArmed := false
+    breakDescTouchCount := 0
+    breakDescInTouch    := false
+if not na(descVal) and close < descVal
+    trendBreakUpArmed := true
+
+// ============================================================
+// GROUP 5 — Multi-Touch Level Break (chart TF, fully independent)
+// ============================================================
+lvlPivHigh = ta.pivothigh(lvlPivotLR, lvlPivotLR)
+lvlPivLow  = ta.pivotlow(lvlPivotLR, lvlPivotLR)
+
+var float resLevel      = na
+var int   resTouchCount = 0
+var bool  resInTouch    = false
+
+var float supLevel      = na
+var int   supTouchCount = 0
+var bool  supInTouch    = false
+
+if not na(lvlPivHigh) and not na(atr)
+    if na(resLevel) or math.abs(lvlPivHigh - resLevel) > levelTolATR * atr
+        resLevel := lvlPivHigh
+        resTouchCount := 0
+        resInTouch := false
+
+if not na(lvlPivLow) and not na(atr)
+    if na(supLevel) or math.abs(lvlPivLow - supLevel) > levelTolATR * atr
+        supLevel := lvlPivLow
+        supTouchCount := 0
+        supInTouch := false
+
+nearRes = not na(resLevel) and not na(atr) and math.abs(high - resLevel) <= levelTolATR * atr
+if nearRes and not resInTouch
+    resTouchCount += 1
+resInTouch := nearRes
+
+nearSup = not na(supLevel) and not na(atr) and math.abs(low - supLevel) <= levelTolATR * atr
+if nearSup and not supInTouch
+    supTouchCount += 1
+supInTouch := nearSup
+
+levelBreakoutUp  = enableLevelBreak and not na(resLevel) and not na(atr) and
+      resTouchCount >= minLevelTouches and
+      close > resLevel + breakoutBufferATR * atr and
+      bodyRatio >= breakoutBodyRatioMin and close > open
+
+levelBreakdownDn = enableLevelBreak and not na(supLevel) and not na(atr) and
+      supTouchCount >= minLevelTouches and
+      close < supLevel - breakoutBufferATR * atr and
+      bodyRatio >= breakoutBodyRatioMin and close < open
+
+brokenResLevel   = resLevel
+brokenResTouches = resTouchCount
+brokenSupLevel   = supLevel
+brokenSupTouches = supTouchCount
+
+if levelBreakoutUp
+    resLevel := na
+    resTouchCount := 0
+    resInTouch := false
+
+if levelBreakdownDn
+    supLevel := na
+    supTouchCount := 0
+    supInTouch := false
+
+barsSinceBreakoutUp  = ta.barssince(levelBreakoutUp)
+barsSinceBreakdownDn = ta.barssince(levelBreakdownDn)
+
+// ============================================================
+// GROUP 3 & 4 — Fresh High/Low (1h) level retest + fresh trendline tag
+// ============================================================
+// NOTE: ta.pivothigh()/ta.pivotlow() do not reliably resolve when called
+// through request.security() (a well-known Pine limitation — they need
+// "future" bars to confirm, which security()'s sampling doesn't give them
+// even though it works fine for non-lookahead values like ATR). So instead
+// we pull the raw 1h high/low/time (proven to work, same as atr1h) and do
+// the pivot detection ourselves in a rolling array on the chart side.
+f_atr1h() => ta.atr(atrLen)
+[htHigh1h, htLow1h, htTime1h, atr1h] = request.security(syminfo.tickerid, freshTF, [high, low, time, f_atr1h()], lookahead=barmerge.lookahead_off)
+
+var float[] htHighArr1h = array.new_float(0)
+var float[] htLowArr1h  = array.new_float(0)
+var int[]   htTimeArr1h = array.new_int(0)
+var int lastHtTime1h = na
+
+float pivHigh1h = na
+float pivLow1h  = na
+// tight zone band around the confirmed level (level +/- touch tolerance) -- this is what draws as the box
+var float freshLowZoneTop      = na
+var float freshLowZoneBottom   = na
+var int   freshLowZoneLeftTime = na
+var float freshHighZoneTop      = na
+var float freshHighZoneBottom   = na
+var int   freshHighZoneLeftTime = na
+
+var float lastPivHigh1h = na
+var float lastPivLow1h  = na
+
+var float freshLowPrice     = na
+var int   freshLowTestCount = 0
+var bool  freshLowInTouch   = false
+var bool  freshLowValid     = false
+
+var float freshHighPrice     = na
+var int   freshHighTestCount = 0
+var bool  freshHighInTouch   = false
+var bool  freshHighValid     = false
+
+var float freshLowPricePrev     = na
+var int   freshLowTestCountPrev = 0
+var bool  freshLowPrevInTouch   = false
+
+var float freshHighPricePrev     = na
+var int   freshHighTestCountPrev = 0
+var bool  freshHighPrevInTouch   = false
+
+var float fAscP1Price = na
+var int   fAscP1Bar   = na
+var float fAscP2Price = na
+var int   fAscP2Bar   = na
+var float fAscSlope   = na
+var float fAscIntercept = na
+var bool  fAscInTouch  = false
+
+var float fDescP1Price = na
+var int   fDescP1Bar   = na
+var float fDescP2Price = na
+var int   fDescP2Bar   = na
+var float fDescSlope   = na
+var float fDescIntercept = na
+var bool  fDescInTouch  = false
+
+// box handles for the fresh-low/fresh-high ZONE boxes (display only, no effect on any signal)
+var box freshLowZoneBoxCur   = na
+var box freshLowZoneBoxPrev  = na
+var box freshHighZoneBoxCur  = na
+var box freshHighZoneBoxPrev = na
+
+newHtBar1h = na(lastHtTime1h) or htTime1h != lastHtTime1h
+if newHtBar1h
+    lastHtTime1h := htTime1h
+    array.push(htHighArr1h, htHigh1h)
+    array.push(htLowArr1h, htLow1h)
+    array.push(htTimeArr1h, htTime1h)
+    maxLen1h = freshPivotLR * 2 + 1
+    if array.size(htHighArr1h) > maxLen1h
+        array.shift(htHighArr1h)
+        array.shift(htLowArr1h)
+        array.shift(htTimeArr1h)
+    if array.size(htHighArr1h) == maxLen1h
+        centerIdx1h  = freshPivotLR
+        centerHigh1h = array.get(htHighArr1h, centerIdx1h)
+        centerLow1h  = array.get(htLowArr1h, centerIdx1h)
+        centerTime1h = array.get(htTimeArr1h, centerIdx1h)
+        isPivHigh1h  = true
+        isPivLow1h   = true
+        for i = 0 to maxLen1h - 1
+            if i != centerIdx1h
+                if array.get(htHighArr1h, i) >= centerHigh1h
+                    isPivHigh1h := false
+                if array.get(htLowArr1h, i) <= centerLow1h
+                    isPivLow1h := false
+        // ---- LOW pivot confirmed -> update fresh-low state immediately (single path, no downstream re-check) ----
+        if isPivLow1h
+            pivLow1h := centerLow1h
+            lastPivLow1h := centerLow1h
+            bool lowRotated1h = false
+            if not na(freshLowPrice) and freshLowPrice != centerLow1h and freshLowTestCount < maxRetestFireCount
+                freshLowPricePrev     := freshLowPrice
+                freshLowTestCountPrev := freshLowTestCount
+                freshLowPrevInTouch   := false
+                lowRotated1h := true
+            freshLowPrice := centerLow1h
+            freshLowTestCount := 0
+            freshLowInTouch := false
+            freshLowValid := true
+            fAscP1Price := fAscP2Price
+            fAscP1Bar   := fAscP2Bar
+            fAscP2Price := centerLow1h
+            fAscP2Bar   := bar_index
+            if not na(fAscP1Price)
+                fAscSlope     := (fAscP2Price - fAscP1Price) / (fAscP2Bar - fAscP1Bar)
+                fAscIntercept := fAscP2Price - fAscSlope * fAscP2Bar
+                fAscInTouch   := false
+            freshLowZoneBottom   := centerLow1h - freshTouchTolATR * atr1h
+            freshLowZoneTop      := centerLow1h + freshTouchTolATR * atr1h
+            freshLowZoneLeftTime := centerTime1h
+            if showFreshZoneBoxes
+                if lowRotated1h
+                    if not na(freshLowZoneBoxPrev)
+                        box.delete(freshLowZoneBoxPrev)
+                    freshLowZoneBoxPrev := freshLowZoneBoxCur
+                    freshLowZoneBoxCur := na
+                else
+                    if not na(freshLowZoneBoxCur)
+                        box.delete(freshLowZoneBoxCur)
+                        freshLowZoneBoxCur := na
+                freshLowZoneBoxCur := box.new(left=freshLowZoneLeftTime, top=freshLowZoneTop, right=htTime1h, bottom=freshLowZoneBottom,
+                  xloc=xloc.bar_time, border_color=color.new(color.green, 0), bgcolor=color.new(color.green, freshZoneBoxOpacity),
+                  text="Fresh Low (1H): " + str.tostring(freshLowPrice, format.mintick) + "\nTest: 0",
+                  text_color=color.white, text_size=size.tiny, text_halign=text.align_center)
+        // ---- HIGH pivot confirmed -> same pattern ----
+        if isPivHigh1h
+            pivHigh1h := centerHigh1h
+            lastPivHigh1h := centerHigh1h
+            bool highRotated1h = false
+            if not na(freshHighPrice) and freshHighPrice != centerHigh1h and freshHighTestCount < maxRetestFireCount
+                freshHighPricePrev     := freshHighPrice
+                freshHighTestCountPrev := freshHighTestCount
+                freshHighPrevInTouch   := false
+                highRotated1h := true
+            freshHighPrice := centerHigh1h
+            freshHighTestCount := 0
+            freshHighInTouch := false
+            freshHighValid := true
+            fDescP1Price := fDescP2Price
+            fDescP1Bar   := fDescP2Bar
+            fDescP2Price := centerHigh1h
+            fDescP2Bar   := bar_index
+            if not na(fDescP1Price)
+                fDescSlope     := (fDescP2Price - fDescP1Price) / (fDescP2Bar - fDescP1Bar)
+                fDescIntercept := fDescP2Price - fDescSlope * fDescP2Bar
+                fDescInTouch   := false
+            freshHighZoneBottom   := centerHigh1h - freshTouchTolATR * atr1h
+            freshHighZoneTop      := centerHigh1h + freshTouchTolATR * atr1h
+            freshHighZoneLeftTime := centerTime1h
+            if showFreshZoneBoxes
+                if highRotated1h
+                    if not na(freshHighZoneBoxPrev)
+                        box.delete(freshHighZoneBoxPrev)
+                    freshHighZoneBoxPrev := freshHighZoneBoxCur
+                    freshHighZoneBoxCur := na
+                else
+                    if not na(freshHighZoneBoxCur)
+                        box.delete(freshHighZoneBoxCur)
+                        freshHighZoneBoxCur := na
+                freshHighZoneBoxCur := box.new(left=freshHighZoneLeftTime, top=freshHighZoneTop, right=htTime1h, bottom=freshHighZoneBottom,
+                  xloc=xloc.bar_time, border_color=color.new(color.red, 0), bgcolor=color.new(color.red, freshZoneBoxOpacity),
+                  text="Fresh High (1H): " + str.tostring(freshHighPrice, format.mintick) + "\nTest: 0",
+                  text_color=color.white, text_size=size.tiny, text_halign=text.align_center)
+
+fAscVal  = na(fAscSlope)  ? na : fAscIntercept  + fAscSlope  * bar_index
+fDescVal = na(fDescSlope) ? na : fDescIntercept + fDescSlope * bar_index
+
+nearFreshLow  = not na(freshLowPrice)  and not na(atr1h) and math.abs(low  - freshLowPrice)  <= freshTouchTolATR * atr1h
+newLowTouch   = nearFreshLow and not freshLowInTouch
+if newLowTouch
+    freshLowTestCount += 1
+freshLowInTouch := nearFreshLow
+
+nearFreshHigh = not na(freshHighPrice) and not na(atr1h) and math.abs(high - freshHighPrice) <= freshTouchTolATR * atr1h
+newHighTouch  = nearFreshHigh and not freshHighInTouch
+if newHighTouch
+    freshHighTestCount += 1
+freshHighInTouch := nearFreshHigh
+
+// level stays "valid" through its 1st and 2nd test only -- 3rd test onward it's exhausted and its box disappears
+// (freshLowPrice/freshHighPrice themselves are left untouched below -- Super Buy/Sell still reads them exactly as before)
+if freshLowTestCount > maxRetestFireCount
+    freshLowValid := false
+if freshHighTestCount > maxRetestFireCount
+    freshHighValid := false
+if not freshLowValid and not na(freshLowZoneBoxCur)
+    box.delete(freshLowZoneBoxCur)
+    freshLowZoneBoxCur := na
+if not freshHighValid and not na(freshHighZoneBoxCur)
+    box.delete(freshHighZoneBoxCur)
+    freshHighZoneBoxCur := na
+
+if not na(freshLowPricePrev) and not na(atr1h)
+    nearFreshLowPrev = math.abs(low - freshLowPricePrev) <= freshTouchTolATR * atr1h
+    if nearFreshLowPrev and not freshLowPrevInTouch
+        freshLowTestCountPrev += 1
+    freshLowPrevInTouch := nearFreshLowPrev
+    if freshLowTestCountPrev >= maxRetestFireCount
+        freshLowPricePrev := na
+        freshLowTestCountPrev := 0
+        freshLowPrevInTouch := false
+        if not na(freshLowZoneBoxPrev)
+            box.delete(freshLowZoneBoxPrev)
+            freshLowZoneBoxPrev := na
+
+if not na(freshHighPricePrev) and not na(atr1h)
+    nearFreshHighPrev = math.abs(high - freshHighPricePrev) <= freshTouchTolATR * atr1h
+    if nearFreshHighPrev and not freshHighPrevInTouch
+        freshHighTestCountPrev += 1
+    freshHighPrevInTouch := nearFreshHighPrev
+    if freshHighTestCountPrev >= maxRetestFireCount
+        freshHighPricePrev := na
+        freshHighTestCountPrev := 0
+        freshHighPrevInTouch := false
+        if not na(freshHighZoneBoxPrev)
+            box.delete(freshHighZoneBoxPrev)
+            freshHighZoneBoxPrev := na
+
+buy1Signal  = enableFreshLevel and newLowTouch  and freshLowTestCount  <= maxRetestFireCount
+sell1Signal = enableFreshLevel and newHighTouch and freshHighTestCount <= maxRetestFireCount
+
+breakdownLikelyEvent = newLowTouch  and freshLowTestCount  >= freshBreakTestCount
+breakoutLikelyEvent  = newHighTouch and freshHighTestCount >= freshBreakTestCount
+
+nearFAsc = not na(fAscVal) and not na(atr1h) and math.abs(low - fAscVal) <= freshTouchTolATR * atr1h
+freshTLBuySignal = enableFreshTrend and nearFAsc and not fAscInTouch
+fAscInTouch := nearFAsc
+
+nearFDesc = not na(fDescVal) and not na(atr1h) and math.abs(high - fDescVal) <= freshTouchTolATR * atr1h
+freshTLSellSignal = enableFreshTrend and nearFDesc and not fDescInTouch
+fDescInTouch := nearFDesc
+
+// keep the zone boxes' right edge growing with the chart, and their labels showing the live test count (display only)
+if showFreshZoneBoxes
+    if not na(freshLowZoneBoxCur)
+        box.set_right(freshLowZoneBoxCur, time)
+        box.set_text(freshLowZoneBoxCur, "Fresh Low (1H): " + str.tostring(freshLowPrice, format.mintick) + "\nTest: " + str.tostring(freshLowTestCount))
+    if not na(freshLowZoneBoxPrev)
+        box.set_right(freshLowZoneBoxPrev, time)
+        box.set_text(freshLowZoneBoxPrev, "Low (prev, 1H): " + str.tostring(freshLowPricePrev, format.mintick) + "\nTest: " + str.tostring(freshLowTestCountPrev))
+    if not na(freshHighZoneBoxCur)
+        box.set_right(freshHighZoneBoxCur, time)
+        box.set_text(freshHighZoneBoxCur, "Fresh High (1H): " + str.tostring(freshHighPrice, format.mintick) + "\nTest: " + str.tostring(freshHighTestCount))
+    if not na(freshHighZoneBoxPrev)
+        box.set_right(freshHighZoneBoxPrev, time)
+        box.set_text(freshHighZoneBoxPrev, "High (prev, 1H): " + str.tostring(freshHighPricePrev, format.mintick) + "\nTest: " + str.tostring(freshHighTestCountPrev))
+
+// ============================================================
+// GROUP 3 (4h leg)
+// ============================================================
+// Same fix as the 1h leg above — pull raw 4h high/low/time and detect
+// pivots ourselves instead of calling ta.pivothigh/pivotlow through security().
+f_atr4h() => ta.atr(atrLen)
+[htHigh4h, htLow4h, htTime4h, atr4hBox] = request.security(syminfo.tickerid, freshTF4h, [high, low, time, f_atr4h()], lookahead=barmerge.lookahead_off)
+
+var float[] htHighArr4h = array.new_float(0)
+var float[] htLowArr4h  = array.new_float(0)
+var int[]   htTimeArr4h = array.new_int(0)
+var int lastHtTime4h = na
+
+float pivHigh4hBox = na
+float pivLow4hBox  = na
+// tight zone band around the confirmed level (level +/- touch tolerance) -- this is what draws as the box
+var float freshLowZoneTop4h      = na
+var float freshLowZoneBottom4h   = na
+var int   freshLowZoneLeftTime4h = na
+var float freshHighZoneTop4h      = na
+var float freshHighZoneBottom4h   = na
+var int   freshHighZoneLeftTime4h = na
+
+var float lastPivHigh4hBox = na
+var float lastPivLow4hBox  = na
+
+var float freshLowPrice4h     = na
+var int   freshLowTestCount4h = 0
+var bool  freshLowInTouch4h   = false
+var bool  freshLowValid4h     = false
+var float freshLowPrice4hPrev     = na
+var int   freshLowTestCount4hPrev = 0
+var bool  freshLowPrev4hInTouch   = false
+
+var float freshHighPrice4h     = na
+var int   freshHighTestCount4h = 0
+var bool  freshHighInTouch4h   = false
+var bool  freshHighValid4h     = false
+var float freshHighPrice4hPrev     = na
+var int   freshHighTestCount4hPrev = 0
+var bool  freshHighPrev4hInTouch   = false
+
+// box handles for the 4h zone boxes (display only)
+var box freshLowZoneBoxCur4h   = na
+var box freshLowZoneBoxPrev4h  = na
+var box freshHighZoneBoxCur4h  = na
+var box freshHighZoneBoxPrev4h = na
+
+newHtBar4h = na(lastHtTime4h) or htTime4h != lastHtTime4h
+if newHtBar4h
+    lastHtTime4h := htTime4h
+    array.push(htHighArr4h, htHigh4h)
+    array.push(htLowArr4h, htLow4h)
+    array.push(htTimeArr4h, htTime4h)
+    maxLen4h = freshPivotLR4h * 2 + 1
+    if array.size(htHighArr4h) > maxLen4h
+        array.shift(htHighArr4h)
+        array.shift(htLowArr4h)
+        array.shift(htTimeArr4h)
+    if array.size(htHighArr4h) == maxLen4h
+        centerIdx4h  = freshPivotLR4h
+        centerHigh4h = array.get(htHighArr4h, centerIdx4h)
+        centerLow4h  = array.get(htLowArr4h, centerIdx4h)
+        centerTime4h = array.get(htTimeArr4h, centerIdx4h)
+        isPivHigh4h  = true
+        isPivLow4h   = true
+        for i = 0 to maxLen4h - 1
+            if i != centerIdx4h
+                if array.get(htHighArr4h, i) >= centerHigh4h
+                    isPivHigh4h := false
+                if array.get(htLowArr4h, i) <= centerLow4h
+                    isPivLow4h := false
+        if isPivLow4h
+            pivLow4hBox := centerLow4h
+            lastPivLow4hBox := centerLow4h
+            bool lowRotated4h = false
+            if not na(freshLowPrice4h) and freshLowPrice4h != centerLow4h and freshLowTestCount4h < maxRetestFireCount
+                freshLowPrice4hPrev     := freshLowPrice4h
+                freshLowTestCount4hPrev := freshLowTestCount4h
+                freshLowPrev4hInTouch   := false
+                lowRotated4h := true
+            freshLowPrice4h := centerLow4h
+            freshLowTestCount4h := 0
+            freshLowInTouch4h := false
+            freshLowValid4h := true
+            freshLowZoneBottom4h   := centerLow4h - freshTouchTolATR4h * atr4hBox
+            freshLowZoneTop4h      := centerLow4h + freshTouchTolATR4h * atr4hBox
+            freshLowZoneLeftTime4h := centerTime4h
+            if showFreshZoneBoxes
+                if lowRotated4h
+                    if not na(freshLowZoneBoxPrev4h)
+                        box.delete(freshLowZoneBoxPrev4h)
+                    freshLowZoneBoxPrev4h := freshLowZoneBoxCur4h
+                    freshLowZoneBoxCur4h := na
+                else
+                    if not na(freshLowZoneBoxCur4h)
+                        box.delete(freshLowZoneBoxCur4h)
+                        freshLowZoneBoxCur4h := na
+                freshLowZoneBoxCur4h := box.new(left=freshLowZoneLeftTime4h, top=freshLowZoneTop4h, right=htTime4h, bottom=freshLowZoneBottom4h,
+                  xloc=xloc.bar_time, border_color=color.new(color.green, 0), bgcolor=color.new(color.green, freshZoneBoxOpacity),
+                  text="Fresh Low (4H): " + str.tostring(freshLowPrice4h, format.mintick) + "\nTest: 0",
+                  text_color=color.white, text_size=size.tiny, text_halign=text.align_center)
+        if isPivHigh4h
+            pivHigh4hBox := centerHigh4h
+            lastPivHigh4hBox := centerHigh4h
+            bool highRotated4h = false
+            if not na(freshHighPrice4h) and freshHighPrice4h != centerHigh4h and freshHighTestCount4h < maxRetestFireCount
+                freshHighPrice4hPrev     := freshHighPrice4h
+                freshHighTestCount4hPrev := freshHighTestCount4h
+                freshHighPrev4hInTouch   := false
+                highRotated4h := true
+            freshHighPrice4h := centerHigh4h
+            freshHighTestCount4h := 0
+            freshHighInTouch4h := false
+            freshHighValid4h := true
+            freshHighZoneBottom4h   := centerHigh4h - freshTouchTolATR4h * atr4hBox
+            freshHighZoneTop4h      := centerHigh4h + freshTouchTolATR4h * atr4hBox
+            freshHighZoneLeftTime4h := centerTime4h
+            if showFreshZoneBoxes
+                if highRotated4h
+                    if not na(freshHighZoneBoxPrev4h)
+                        box.delete(freshHighZoneBoxPrev4h)
+                    freshHighZoneBoxPrev4h := freshHighZoneBoxCur4h
+                    freshHighZoneBoxCur4h := na
+                else
+                    if not na(freshHighZoneBoxCur4h)
+                        box.delete(freshHighZoneBoxCur4h)
+                        freshHighZoneBoxCur4h := na
+                freshHighZoneBoxCur4h := box.new(left=freshHighZoneLeftTime4h, top=freshHighZoneTop4h, right=htTime4h, bottom=freshHighZoneBottom4h,
+                  xloc=xloc.bar_time, border_color=color.new(color.red, 0), bgcolor=color.new(color.red, freshZoneBoxOpacity),
+                  text="Fresh High (4H): " + str.tostring(freshHighPrice4h, format.mintick) + "\nTest: 0",
+                  text_color=color.white, text_size=size.tiny, text_halign=text.align_center)
+
+if not na(freshLowPrice4h) and not na(atr4hBox)
+    nearFreshLow4h = math.abs(low - freshLowPrice4h) <= freshTouchTolATR4h * atr4hBox
+    if nearFreshLow4h and not freshLowInTouch4h
+        freshLowTestCount4h += 1
+    freshLowInTouch4h := nearFreshLow4h
+
+if not na(freshHighPrice4h) and not na(atr4hBox)
+    nearFreshHigh4h = math.abs(high - freshHighPrice4h) <= freshTouchTolATR4h * atr4hBox
+    if nearFreshHigh4h and not freshHighInTouch4h
+        freshHighTestCount4h += 1
+    freshHighInTouch4h := nearFreshHigh4h
+
+// valid through test 1 and 2 only -- 3rd test onward, exhausted, box disappears (freshLowPrice4h/freshHighPrice4h left untouched)
+if freshLowTestCount4h > maxRetestFireCount
+    freshLowValid4h := false
+if freshHighTestCount4h > maxRetestFireCount
+    freshHighValid4h := false
+if not freshLowValid4h and not na(freshLowZoneBoxCur4h)
+    box.delete(freshLowZoneBoxCur4h)
+    freshLowZoneBoxCur4h := na
+if not freshHighValid4h and not na(freshHighZoneBoxCur4h)
+    box.delete(freshHighZoneBoxCur4h)
+    freshHighZoneBoxCur4h := na
+
+if not na(freshLowPrice4hPrev) and not na(atr4hBox)
+    nearFreshLow4hPrev = math.abs(low - freshLowPrice4hPrev) <= freshTouchTolATR4h * atr4hBox
+    if nearFreshLow4hPrev and not freshLowPrev4hInTouch
+        freshLowTestCount4hPrev += 1
+    freshLowPrev4hInTouch := nearFreshLow4hPrev
+    if freshLowTestCount4hPrev >= maxRetestFireCount
+        freshLowPrice4hPrev := na
+        freshLowTestCount4hPrev := 0
+        freshLowPrev4hInTouch := false
+        if not na(freshLowZoneBoxPrev4h)
+            box.delete(freshLowZoneBoxPrev4h)
+            freshLowZoneBoxPrev4h := na
+
+if not na(freshHighPrice4hPrev) and not na(atr4hBox)
+    nearFreshHigh4hPrev = math.abs(high - freshHighPrice4hPrev) <= freshTouchTolATR4h * atr4hBox
+    if nearFreshHigh4hPrev and not freshHighPrev4hInTouch
+        freshHighTestCount4hPrev += 1
+    freshHighPrev4hInTouch := nearFreshHigh4hPrev
+    if freshHighTestCount4hPrev >= maxRetestFireCount
+        freshHighPrice4hPrev := na
+        freshHighTestCount4hPrev := 0
+        freshHighPrev4hInTouch := false
+        if not na(freshHighZoneBoxPrev4h)
+            box.delete(freshHighZoneBoxPrev4h)
+            freshHighZoneBoxPrev4h := na
+
+// keep the 4h zone boxes' right edge growing with the chart, and their labels live (display only)
+if showFreshZoneBoxes
+    if not na(freshLowZoneBoxCur4h)
+        box.set_right(freshLowZoneBoxCur4h, time)
+        box.set_text(freshLowZoneBoxCur4h, "Fresh Low (4H): " + str.tostring(freshLowPrice4h, format.mintick) + "\nTest: " + str.tostring(freshLowTestCount4h))
+    if not na(freshLowZoneBoxPrev4h)
+        box.set_right(freshLowZoneBoxPrev4h, time)
+        box.set_text(freshLowZoneBoxPrev4h, "Low (prev, 4H): " + str.tostring(freshLowPrice4hPrev, format.mintick) + "\nTest: " + str.tostring(freshLowTestCount4hPrev))
+    if not na(freshHighZoneBoxCur4h)
+        box.set_right(freshHighZoneBoxCur4h, time)
+        box.set_text(freshHighZoneBoxCur4h, "Fresh High (4H): " + str.tostring(freshHighPrice4h, format.mintick) + "\nTest: " + str.tostring(freshHighTestCount4h))
+    if not na(freshHighZoneBoxPrev4h)
+        box.set_right(freshHighZoneBoxPrev4h, time)
+        box.set_text(freshHighZoneBoxPrev4h, "High (prev, 4H): " + str.tostring(freshHighPrice4hPrev, format.mintick) + "\nTest: " + str.tostring(freshHighTestCount4hPrev))
+
+// ============================================================
+// GROUP 3 (1.5h leg)
+// ============================================================
+// Same fix as the 1h leg above — pull raw 1.5h high/low/time and detect
+// pivots ourselves instead of calling ta.pivothigh/pivotlow through security().
+f_atr15() => ta.atr(atrLen)
+[htHigh15, htLow15, htTime15, atr15Box] = request.security(syminfo.tickerid, freshTF15, [high, low, time, f_atr15()], lookahead=barmerge.lookahead_off)
+
+var float[] htHighArr15 = array.new_float(0)
+var float[] htLowArr15  = array.new_float(0)
+var int lastHtTime15 = na
+
+float pivHigh15Box = na
+float pivLow15Box  = na
+
+var float lastPivHigh15Box = na
+var float lastPivLow15Box  = na
+
+var float freshLowPrice15     = na
+var int   freshLowTestCount15 = 0
+var bool  freshLowInTouch15   = false
+var float freshLowPrice15Prev     = na
+var int   freshLowTestCount15Prev = 0
+var bool  freshLowPrev15InTouch   = false
+
+var float freshHighPrice15     = na
+var int   freshHighTestCount15 = 0
+var bool  freshHighInTouch15   = false
+var float freshHighPrice15Prev     = na
+var int   freshHighTestCount15Prev = 0
+var bool  freshHighPrev15InTouch   = false
+
+newHtBar15 = na(lastHtTime15) or htTime15 != lastHtTime15
+if newHtBar15
+    lastHtTime15 := htTime15
+    array.push(htHighArr15, htHigh15)
+    array.push(htLowArr15, htLow15)
+    maxLen15 = freshPivotLR15 * 2 + 1
+    if array.size(htHighArr15) > maxLen15
+        array.shift(htHighArr15)
+        array.shift(htLowArr15)
+    if array.size(htHighArr15) == maxLen15
+        centerIdx15  = freshPivotLR15
+        centerHigh15 = array.get(htHighArr15, centerIdx15)
+        centerLow15  = array.get(htLowArr15, centerIdx15)
+        isPivHigh15  = true
+        isPivLow15   = true
+        for i = 0 to maxLen15 - 1
+            if i != centerIdx15
+                if array.get(htHighArr15, i) >= centerHigh15
+                    isPivHigh15 := false
+                if array.get(htLowArr15, i) <= centerLow15
+                    isPivLow15 := false
+        if isPivLow15
+            pivLow15Box := centerLow15
+            lastPivLow15Box := centerLow15
+            if not na(freshLowPrice15) and freshLowPrice15 != centerLow15 and freshLowTestCount15 < maxRetestFireCount
+                freshLowPrice15Prev     := freshLowPrice15
+                freshLowTestCount15Prev := freshLowTestCount15
+                freshLowPrev15InTouch   := false
+            freshLowPrice15 := centerLow15
+            freshLowTestCount15 := 0
+            freshLowInTouch15 := false
+        if isPivHigh15
+            pivHigh15Box := centerHigh15
+            lastPivHigh15Box := centerHigh15
+            if not na(freshHighPrice15) and freshHighPrice15 != centerHigh15 and freshHighTestCount15 < maxRetestFireCount
+                freshHighPrice15Prev     := freshHighPrice15
+                freshHighTestCount15Prev := freshHighTestCount15
+                freshHighPrev15InTouch   := false
+            freshHighPrice15 := centerHigh15
+            freshHighTestCount15 := 0
+            freshHighInTouch15 := false
+
+if not na(freshLowPrice15) and not na(atr15Box)
+    nearFreshLow15 = math.abs(low - freshLowPrice15) <= freshTouchTolATR15 * atr15Box
+    if nearFreshLow15 and not freshLowInTouch15
+        freshLowTestCount15 += 1
+    freshLowInTouch15 := nearFreshLow15
+    // valid through test 1 and 2 only -- 3rd test onward, exhausted, value clears (matches box behaviour on 1H/4H)
+    if freshLowTestCount15 > maxRetestFireCount
+        freshLowPrice15 := na
+        freshLowTestCount15 := 0
+        freshLowInTouch15 := false
+
+if not na(freshHighPrice15) and not na(atr15Box)
+    nearFreshHigh15 = math.abs(high - freshHighPrice15) <= freshTouchTolATR15 * atr15Box
+    if nearFreshHigh15 and not freshHighInTouch15
+        freshHighTestCount15 += 1
+    freshHighInTouch15 := nearFreshHigh15
+    if freshHighTestCount15 > maxRetestFireCount
+        freshHighPrice15 := na
+        freshHighTestCount15 := 0
+        freshHighInTouch15 := false
+
+if not na(freshLowPrice15Prev) and not na(atr15Box)
+    nearFreshLow15Prev = math.abs(low - freshLowPrice15Prev) <= freshTouchTolATR15 * atr15Box
+    if nearFreshLow15Prev and not freshLowPrev15InTouch
+        freshLowTestCount15Prev += 1
+    freshLowPrev15InTouch := nearFreshLow15Prev
+    if freshLowTestCount15Prev >= maxRetestFireCount
+        freshLowPrice15Prev := na
+        freshLowTestCount15Prev := 0
+        freshLowPrev15InTouch := false
+
+if not na(freshHighPrice15Prev) and not na(atr15Box)
+    nearFreshHigh15Prev = math.abs(high - freshHighPrice15Prev) <= freshTouchTolATR15 * atr15Box
+    if nearFreshHigh15Prev and not freshHighPrev15InTouch
+        freshHighTestCount15Prev += 1
+    freshHighPrev15InTouch := nearFreshHigh15Prev
+    if freshHighTestCount15Prev >= maxRetestFireCount
+        freshHighPrice15Prev := na
+        freshHighTestCount15Prev := 0
+        freshHighPrev15InTouch := false
+
+// ============================================================
+// GROUP 6 — Super Buy / Super Sell (ADD-ON, fully independent)
+// ============================================================
+barsSinceSweepLow  = ta.barssince(isSweepLow)
+barsSinceSweepHigh = ta.barssince(isSweepHigh)
+
+nearDemandZone = (not na(freshLowPrice) and not na(atr) and math.abs(low - freshLowPrice) <= superZoneTolATR * atr) or
+                 (not na(supLevel)      and not na(atr) and math.abs(low - supLevel)      <= superZoneTolATR * atr)
+nearSupplyZone = (not na(freshHighPrice) and not na(atr) and math.abs(high - freshHighPrice) <= superZoneTolATR * atr) or
+                 (not na(resLevel)       and not na(atr) and math.abs(high - resLevel)       <= superZoneTolATR * atr)
+
+strongBullCandle = not na(bodyRatio) and bodyRatio >= superMinBodyRatio and close > open
+strongBearCandle = not na(bodyRatio) and bodyRatio >= superMinBodyRatio and close < open
+
+// ---- Strict Mode overrides (only take effect when superStrictMode = true; default OFF keeps everything above unchanged) ----
+effSuperZoneTolATR   = superStrictMode ? superStrictZoneTolATR   : superZoneTolATR
+effSuperMinBodyRatio = superStrictMode ? superStrictMinBodyRatio : superMinBodyRatio
+effSuperMinConfluence = superStrictMode ? superStrictMinConfluence : superMinConfluence
+
+nearDemandZoneStrict = not na(freshLowPrice)  and not na(atr) and freshLowValid  and math.abs(low  - freshLowPrice)  <= effSuperZoneTolATR * atr
+nearSupplyZoneStrict = not na(freshHighPrice) and not na(atr) and freshHighValid and math.abs(high - freshHighPrice) <= effSuperZoneTolATR * atr
+
+effNearDemandZone = superStrictMode and superStrictFreshOnly ? nearDemandZoneStrict : nearDemandZone
+effNearSupplyZone = superStrictMode and superStrictFreshOnly ? nearSupplyZoneStrict : nearSupplyZone
+
+effStrongBullCandle = not na(bodyRatio) and bodyRatio >= effSuperMinBodyRatio and close > open
+effStrongBearCandle = not na(bodyRatio) and bodyRatio >= effSuperMinBodyRatio and close < open
+
+superBullConfluenceCount = 0
+for i = 0 to superConfluenceLookback - 1
+    if buySignal[i] or trendBuySignal[i] or buy1Signal[i] or freshTLBuySignal[i]
+        superBullConfluenceCount += 1
+
+superBearConfluenceCount = 0
+for i = 0 to superConfluenceLookback - 1
+    if sellSignal[i] or trendSellSignal[i] or sell1Signal[i] or freshTLSellSignal[i]
+        superBearConfluenceCount += 1
+
+superBuySignal  = enableSuper and not na(barsSinceSweepLow)  and barsSinceSweepLow  <= superConfirmBars and
+                   effStrongBullCandle and effNearDemandZone and superBullConfluenceCount >= effSuperMinConfluence
+
+superSellSignal = enableSuper and not na(barsSinceSweepHigh) and barsSinceSweepHigh <= superConfirmBars and
+                   effStrongBearCandle and effNearSupplyZone and superBearConfluenceCount >= effSuperMinConfluence
+
+// ============================================================
+// GROUP 7 — 1H / 4H Support/Resistance Test Counter (ADD-ON, independent)
+// ============================================================
+f_srHigh() => ta.pivothigh(high, srPivotLR, srPivotLR)
+f_srLow()  => ta.pivotlow(low, srPivotLR, srPivotLR)
+f_srAtr()  => ta.atr(atrLen)
+
+[srPivHigh1h, srPivLow1h, srAtr1h] = request.security(syminfo.tickerid, "60",  [f_srHigh(), f_srLow(), f_srAtr()], lookahead=barmerge.lookahead_off)
+[srPivHigh4h, srPivLow4h, srAtr4h] = request.security(syminfo.tickerid, "240", [f_srHigh(), f_srLow(), f_srAtr()], lookahead=barmerge.lookahead_off)
+
+var float srRes1h = na
+var int   srResCount1h = 0
+var bool  srResInTouch1h = false
+var float srSup1h = na
+var int   srSupCount1h = 0
+var bool  srSupInTouch1h = false
+
+var float srRes4h = na
+var int   srResCount4h = 0
+var bool  srResInTouch4h = false
+var float srSup4h = na
+var int   srSupCount4h = 0
+var bool  srSupInTouch4h = false
+
+if not na(srPivHigh1h) and not na(srAtr1h)
+    if na(srRes1h) or math.abs(srPivHigh1h - srRes1h) > srTolATR * srAtr1h
+        srRes1h := srPivHigh1h
+        srResCount1h := 0
+        srResInTouch1h := false
+if not na(srPivLow1h) and not na(srAtr1h)
+    if na(srSup1h) or math.abs(srPivLow1h - srSup1h) > srTolATR * srAtr1h
+        srSup1h := srPivLow1h
+        srSupCount1h := 0
+        srSupInTouch1h := false
+
+srNearRes1h = not na(srRes1h) and not na(srAtr1h) and math.abs(high - srRes1h) <= srTolATR * srAtr1h
+if srNearRes1h and not srResInTouch1h
+    srResCount1h += 1
+srResInTouch1h := srNearRes1h
+
+srNearSup1h = not na(srSup1h) and not na(srAtr1h) and math.abs(low - srSup1h) <= srTolATR * srAtr1h
+if srNearSup1h and not srSupInTouch1h
+    srSupCount1h += 1
+srSupInTouch1h := srNearSup1h
+
+if not na(srPivHigh4h) and not na(srAtr4h)
+    if na(srRes4h) or math.abs(srPivHigh4h - srRes4h) > srTolATR * srAtr4h
+        srRes4h := srPivHigh4h
+        srResCount4h := 0
+        srResInTouch4h := false
+if not na(srPivLow4h) and not na(srAtr4h)
+    if na(srSup4h) or math.abs(srPivLow4h - srSup4h) > srTolATR * srAtr4h
+        srSup4h := srPivLow4h
+        srSupCount4h := 0
+        srSupInTouch4h := false
+
+srNearRes4h = not na(srRes4h) and not na(srAtr4h) and math.abs(high - srRes4h) <= srTolATR * srAtr4h
+if srNearRes4h and not srResInTouch4h
+    srResCount4h += 1
+srResInTouch4h := srNearRes4h
+
+srNearSup4h = not na(srSup4h) and not na(srAtr4h) and math.abs(low - srSup4h) <= srTolATR * srAtr4h
+if srNearSup4h and not srSupInTouch4h
+    srSupCount4h += 1
+srSupInTouch4h := srNearSup4h
+
+// ============================================================
+// GROUP 10 — Hammer / Shooting Star MTF Breakout (ADD-ON, fully independent)
+// Pattern candle (Hammer at a fresh low / Shooting Star at a fresh high) is
+// read from the pattern TF using the previous CLOSED bar there (open[1]/high[1]/
+// low[1]/close[1] via request.security, lookahead_off) — non-repainting.
+// Breakout confirmation is checked on the confirm TFs' current (forming) bar,
+// same as every other live signal in this script — it can update until that
+// confirm-TF bar closes, so use "once per bar close" alerts if you want only
+// the final confirmed print.
+// ============================================================
+f_hamLeg(tf) =>
+    [o1, h1, l1, c1, t] = request.security(syminfo.tickerid, tf, [open[1], high[1], low[1], close[1], time], lookahead=barmerge.lookahead_off)
+    [o1, h1, l1, c1, t]
+
+[hamO1, hamH1, hamL1, hamC1, hamT1] = f_hamLeg(hamTF1)
+[hamO2, hamH2, hamL2, hamC2, hamT2] = f_hamLeg(hamTF2)
+
+f_hamShape(o, h, l, c) =>
+    r  = h - l
+    b  = math.abs(c - o)
+    br = r > 0 ? b / r : na
+    lw = math.min(o, c) - l
+    uw = h - math.max(o, c)
+    lwr = r > 0 ? lw / r : na
+    uwr = r > 0 ? uw / r : na
+    [br, lwr, uwr]
+
+[hamBR1, hamLWR1, hamUWR1] = f_hamShape(hamO1, hamH1, hamL1, hamC1)
+[hamBR2, hamLWR2, hamUWR2] = f_hamShape(hamO2, hamH2, hamL2, hamC2)
+
+isHammer1  = not na(hamBR1) and hamBR1 <= hamMaxBodyRatio and hamLWR1 >= hamMinWickRatio and hamUWR1 <= hamMaxOppWickRatio
+isStar1    = not na(hamBR1) and hamBR1 <= hamMaxBodyRatio and hamUWR1 >= hamMinWickRatio and hamLWR1 <= hamMaxOppWickRatio
+isHammer2  = not na(hamBR2) and hamBR2 <= hamMaxBodyRatio and hamLWR2 >= hamMinWickRatio and hamUWR2 <= hamMaxOppWickRatio
+isStar2    = not na(hamBR2) and hamBR2 <= hamMaxBodyRatio and hamUWR2 >= hamMinWickRatio and hamLWR2 <= hamMaxOppWickRatio
+
+var int lastHamT1 = na
+var int lastHamT2 = na
+newHam1 = na(lastHamT1) or hamT1 != lastHamT1
+newHam2 = na(lastHamT2) or hamT2 != lastHamT2
+
+var float[] hamLowArr1  = array.new_float(0)
+var float[] hamHighArr1 = array.new_float(0)
+var float[] hamLowArr2  = array.new_float(0)
+var float[] hamHighArr2 = array.new_float(0)
+
+contextSupport1 = false
+contextResist1  = false
+contextSupport2 = false
+contextResist2  = false
+
+if newHam1
+    lastHamT1 := hamT1
+    priorMinLow1  = array.size(hamLowArr1)  > 0 ? array.min(hamLowArr1)  : na
+    priorMaxHigh1 = array.size(hamHighArr1) > 0 ? array.max(hamHighArr1) : na
+    contextSupport1 := not na(priorMinLow1)  and hamL1 <= priorMinLow1
+    contextResist1  := not na(priorMaxHigh1) and hamH1 >= priorMaxHigh1
+    array.push(hamLowArr1, hamL1)
+    array.push(hamHighArr1, hamH1)
+    if array.size(hamLowArr1) > hamContextLookback
+        array.shift(hamLowArr1)
+        array.shift(hamHighArr1)
+
+if newHam2
+    lastHamT2 := hamT2
+    priorMinLow2  = array.size(hamLowArr2)  > 0 ? array.min(hamLowArr2)  : na
+    priorMaxHigh2 = array.size(hamHighArr2) > 0 ? array.max(hamHighArr2) : na
+    contextSupport2 := not na(priorMinLow2)  and hamL2 <= priorMinLow2
+    contextResist2  := not na(priorMaxHigh2) and hamH2 >= priorMaxHigh2
+    array.push(hamLowArr2, hamL2)
+    array.push(hamHighArr2, hamH2)
+    if array.size(hamLowArr2) > hamContextLookback
+        array.shift(hamLowArr2)
+        array.shift(hamHighArr2)
+
+var float hamHighLevel1 = na
+var float hamLowLevel1  = na
+var int   hamBar1       = na
+var bool  hamArmed1     = false
+
+var float starLowLevel1  = na
+var float starHighLevel1 = na
+var int   starBar1       = na
+var bool  starArmed1     = false
+
+var float hamHighLevel2 = na
+var float hamLowLevel2  = na
+var int   hamBar2       = na
+var bool  hamArmed2     = false
+
+var float starLowLevel2  = na
+var float starHighLevel2 = na
+var int   starBar2       = na
+var bool  starArmed2     = false
+
+if enableHammerStrategy and newHam1 and isHammer1 and contextSupport1
+    hamHighLevel1 := hamH1
+    hamLowLevel1  := hamL1
+    hamBar1       := bar_index
+    hamArmed1     := true
+
+if enableHammerStrategy and newHam1 and isStar1 and contextResist1
+    starLowLevel1  := hamL1
+    starHighLevel1 := hamH1
+    starBar1       := bar_index
+    starArmed1     := true
+
+if enableHammerStrategy and newHam2 and isHammer2 and contextSupport2
+    hamHighLevel2 := hamH2
+    hamLowLevel2  := hamL2
+    hamBar2       := bar_index
+    hamArmed2     := true
+
+if enableHammerStrategy and newHam2 and isStar2 and contextResist2
+    starLowLevel2  := hamL2
+    starHighLevel2 := hamH2
+    starBar2       := bar_index
+    starArmed2     := true
+
+[cf1O, cf1H, cf1L, cf1C] = request.security(syminfo.tickerid, hamConfirmTF1, [open, high, low, close], lookahead=barmerge.lookahead_off)
+[cf2O, cf2H, cf2L, cf2C] = request.security(syminfo.tickerid, hamConfirmTF2, [open, high, low, close], lookahead=barmerge.lookahead_off)
+
+cf1Rng = cf1H - cf1L
+cf1Body = math.abs(cf1C - cf1O)
+cf1BodyRatio = cf1Rng > 0 ? cf1Body / cf1Rng : na
+
+cf2Rng = cf2H - cf2L
+cf2Body = math.abs(cf2C - cf2O)
+cf2BodyRatio = cf2Rng > 0 ? cf2Body / cf2Rng : na
+
+goodBull1 = not na(cf1BodyRatio) and cf1BodyRatio >= hamConfirmBodyRatio and cf1C > cf1O
+goodBull2 = not na(cf2BodyRatio) and cf2BodyRatio >= hamConfirmBodyRatio and cf2C > cf2O
+goodBear1 = not na(cf1BodyRatio) and cf1BodyRatio >= hamConfirmBodyRatio and cf1C < cf1O
+goodBear2 = not na(cf2BodyRatio) and cf2BodyRatio >= hamConfirmBodyRatio and cf2C < cf2O
+
+barsSinceHam1  = na(hamBar1)  ? na : bar_index - hamBar1
+barsSinceStar1 = na(starBar1) ? na : bar_index - starBar1
+barsSinceHam2  = na(hamBar2)  ? na : bar_index - hamBar2
+barsSinceStar2 = na(starBar2) ? na : bar_index - starBar2
+
+hamBreakout1  = hamArmed1  and not na(barsSinceHam1)  and barsSinceHam1  <= hamMaxWaitBars and
+     cf1C > hamHighLevel1 and cf2C > hamHighLevel1 and goodBull1 and goodBull2
+starBreakout1 = starArmed1 and not na(barsSinceStar1) and barsSinceStar1 <= hamMaxWaitBars and
+     cf1C < starLowLevel1 and cf2C < starLowLevel1 and goodBear1 and goodBear2
+
+hamBreakout2  = hamArmed2  and not na(barsSinceHam2)  and barsSinceHam2  <= hamMaxWaitBars and
+     cf1C > hamHighLevel2 and cf2C > hamHighLevel2 and goodBull1 and goodBull2
+starBreakout2 = starArmed2 and not na(barsSinceStar2) and barsSinceStar2 <= hamMaxWaitBars and
+     cf1C < starLowLevel2 and cf2C < starLowLevel2 and goodBear1 and goodBear2
+
+hamBuySignal   = enableHammerStrategy and (hamBreakout1 or hamBreakout2)
+starSellSignal = enableHammerStrategy and (starBreakout1 or starBreakout2)
+
+hamBuySL   = hamBreakout1 ? hamLowLevel1  : hamLowLevel2
+starSellSL = starBreakout1 ? starHighLevel1 : starHighLevel2
+hamBuyLevelUsed   = hamBreakout1 ? hamHighLevel1 : hamHighLevel2
+starSellLevelUsed = starBreakout1 ? starLowLevel1 : starLowLevel2
+
+if hamBreakout1
+    hamArmed1 := false
+if hamBreakout2
+    hamArmed2 := false
+if starBreakout1
+    starArmed1 := false
+if starBreakout2
+    starArmed2 := false
+
+if hamArmed1 and not na(barsSinceHam1) and barsSinceHam1 > hamMaxWaitBars
+    hamArmed1 := false
+if hamArmed2 and not na(barsSinceHam2) and barsSinceHam2 > hamMaxWaitBars
+    hamArmed2 := false
+if starArmed1 and not na(barsSinceStar1) and barsSinceStar1 > hamMaxWaitBars
+    starArmed1 := false
+if starArmed2 and not na(barsSinceStar2) and barsSinceStar2 > hamMaxWaitBars
+    starArmed2 := false
+
+// ============================================================
+// GROUP 11 — Doji MTF Breakout (1.5H / 4H fresh level + LTF confirmation) — ADD-ON, fully independent
+// Reuses f_hamLeg()/f_hamShape() helper functions already defined in Group 10 above (read-only reuse,
+// nothing in Group 10 is modified). A Doji forming AT a fresh 1.5H/4H high or low arms a watch; the
+// breakout/breakdown is only confirmed once a LOWER timeframe candle (30m for the 1.5H leg, 1H for the
+// 4H leg) actually closes beyond that doji's high/low with a strong body (>= dojiConfirmBodyRatio).
+// ============================================================
+[dojiO15, dojiH15, dojiL15, dojiC15, dojiT15] = f_hamLeg(freshTF15)
+[dojiO4h, dojiH4h, dojiL4h, dojiC4h, dojiT4h] = f_hamLeg(freshTF4h)
+
+[dojiBR15, dojiLWR15, dojiUWR15] = f_hamShape(dojiO15, dojiH15, dojiL15, dojiC15)
+[dojiBR4h, dojiLWR4h, dojiUWR4h] = f_hamShape(dojiO4h, dojiH4h, dojiL4h, dojiC4h)
+
+isDoji15 = enableDojiMTF and not na(dojiBR15) and dojiBR15 <= dojiMaxBodyRatio
+isDoji4h = enableDojiMTF and not na(dojiBR4h) and dojiBR4h <= dojiMaxBodyRatio
+
+var int lastDojiT15 = na
+var int lastDojiT4h = na
+newDoji15 = na(lastDojiT15) or dojiT15 != lastDojiT15
+newDoji4h = na(lastDojiT4h) or dojiT4h != lastDojiT4h
+
+if newDoji15
+    lastDojiT15 := dojiT15
+if newDoji4h
+    lastDojiT4h := dojiT4h
+
+dojiAtFreshHigh15 = newDoji15 and isDoji15 and not na(freshHighPrice15) and not na(atr15Box) and math.abs(dojiH15 - freshHighPrice15) <= freshTouchTolATR15 * atr15Box
+dojiAtFreshLow15  = newDoji15 and isDoji15 and not na(freshLowPrice15)  and not na(atr15Box) and math.abs(dojiL15 - freshLowPrice15)  <= freshTouchTolATR15 * atr15Box
+
+dojiAtFreshHigh4h = newDoji4h and isDoji4h and not na(freshHighPrice4h) and not na(atr4hBox) and math.abs(dojiH4h - freshHighPrice4h) <= freshTouchTolATR4h * atr4hBox
+dojiAtFreshLow4h  = newDoji4h and isDoji4h and not na(freshLowPrice4h)  and not na(atr4hBox) and math.abs(dojiL4h - freshLowPrice4h)  <= freshTouchTolATR4h * atr4hBox
+
+var float dojiSellHigh15  = na
+var float dojiSellLow15   = na
+var int   dojiSellBar15   = na
+var bool  dojiSellArmed15 = false
+
+var float dojiBuyHigh15  = na
+var float dojiBuyLow15   = na
+var int   dojiBuyBar15   = na
+var bool  dojiBuyArmed15 = false
+
+var float dojiSellHigh4h  = na
+var float dojiSellLow4h   = na
+var int   dojiSellBar4h   = na
+var bool  dojiSellArmed4h = false
+
+var float dojiBuyHigh4h  = na
+var float dojiBuyLow4h   = na
+var int   dojiBuyBar4h   = na
+var bool  dojiBuyArmed4h = false
+
+if dojiAtFreshHigh15
+    dojiSellHigh15  := dojiH15
+    dojiSellLow15   := dojiL15
+    dojiSellBar15   := bar_index
+    dojiSellArmed15 := true
+
+if dojiAtFreshLow15
+    dojiBuyHigh15  := dojiH15
+    dojiBuyLow15   := dojiL15
+    dojiBuyBar15   := bar_index
+    dojiBuyArmed15 := true
+
+if dojiAtFreshHigh4h
+    dojiSellHigh4h  := dojiH4h
+    dojiSellLow4h   := dojiL4h
+    dojiSellBar4h   := bar_index
+    dojiSellArmed4h := true
+
+if dojiAtFreshLow4h
+    dojiBuyHigh4h  := dojiH4h
+    dojiBuyLow4h   := dojiL4h
+    dojiBuyBar4h   := bar_index
+    dojiBuyArmed4h := true
+
+[dcf15O, dcf15H, dcf15L, dcf15C] = request.security(syminfo.tickerid, dojiConfirmTF15, [open, high, low, close], lookahead=barmerge.lookahead_off)
+[dcf1hO, dcf1hH, dcf1hL, dcf1hC] = request.security(syminfo.tickerid, dojiConfirmTF4h, [open, high, low, close], lookahead=barmerge.lookahead_off)
+
+dcf15Rng = dcf15H - dcf15L
+dcf15Body = math.abs(dcf15C - dcf15O)
+dcf15BodyRatio = dcf15Rng > 0 ? dcf15Body / dcf15Rng : na
+
+dcf1hRng = dcf1hH - dcf1hL
+dcf1hBody = math.abs(dcf1hC - dcf1hO)
+dcf1hBodyRatio = dcf1hRng > 0 ? dcf1hBody / dcf1hRng : na
+
+dojiGoodBull15 = not na(dcf15BodyRatio) and dcf15BodyRatio >= dojiConfirmBodyRatio and dcf15C > dcf15O
+dojiGoodBear15 = not na(dcf15BodyRatio) and dcf15BodyRatio >= dojiConfirmBodyRatio and dcf15C < dcf15O
+dojiGoodBull1h = not na(dcf1hBodyRatio) and dcf1hBodyRatio >= dojiConfirmBodyRatio and dcf1hC > dcf1hO
+dojiGoodBear1h = not na(dcf1hBodyRatio) and dcf1hBodyRatio >= dojiConfirmBodyRatio and dcf1hC < dcf1hO
+
+barsSinceDojiSell15 = na(dojiSellBar15) ? na : bar_index - dojiSellBar15
+barsSinceDojiBuy15  = na(dojiBuyBar15)  ? na : bar_index - dojiBuyBar15
+barsSinceDojiSell4h = na(dojiSellBar4h) ? na : bar_index - dojiSellBar4h
+barsSinceDojiBuy4h  = na(dojiBuyBar4h)  ? na : bar_index - dojiBuyBar4h
+
+dojiSellBreak15 = dojiSellArmed15 and not na(barsSinceDojiSell15) and barsSinceDojiSell15 <= dojiMaxWaitBars and
+     dcf15C < dojiSellLow15 and dojiGoodBear15
+dojiBuyBreak15  = dojiBuyArmed15  and not na(barsSinceDojiBuy15)  and barsSinceDojiBuy15  <= dojiMaxWaitBars and
+     dcf15C > dojiBuyHigh15 and dojiGoodBull15
+
+dojiSellBreak4h = dojiSellArmed4h and not na(barsSinceDojiSell4h) and barsSinceDojiSell4h <= dojiMaxWaitBars and
+     dcf1hC < dojiSellLow4h and dojiGoodBear1h
+dojiBuyBreak4h  = dojiBuyArmed4h  and not na(barsSinceDojiBuy4h)  and barsSinceDojiBuy4h  <= dojiMaxWaitBars and
+     dcf1hC > dojiBuyHigh4h and dojiGoodBull1h
+
+dojiBuySignal  = enableDojiMTF and (dojiBuyBreak15 or dojiBuyBreak4h)
+dojiSellSignal = enableDojiMTF and (dojiSellBreak15 or dojiSellBreak4h)
+
+dojiBuySL         = dojiBuyBreak15  ? dojiBuyLow15   : dojiBuyLow4h
+dojiSellSL        = dojiSellBreak15 ? dojiSellHigh15  : dojiSellHigh4h
+dojiBuyLevelUsed  = dojiBuyBreak15  ? dojiBuyHigh15   : dojiBuyHigh4h
+dojiSellLevelUsed = dojiSellBreak15 ? dojiSellLow15   : dojiSellLow4h
+
+if dojiBuyBreak15
+    dojiBuyArmed15 := false
+if dojiBuyBreak4h
+    dojiBuyArmed4h := false
+if dojiSellBreak15
+    dojiSellArmed15 := false
+if dojiSellBreak4h
+    dojiSellArmed4h := false
+
+if dojiBuyArmed15 and not na(barsSinceDojiBuy15) and barsSinceDojiBuy15 > dojiMaxWaitBars
+    dojiBuyArmed15 := false
+if dojiBuyArmed4h and not na(barsSinceDojiBuy4h) and barsSinceDojiBuy4h > dojiMaxWaitBars
+    dojiBuyArmed4h := false
+if dojiSellArmed15 and not na(barsSinceDojiSell15) and barsSinceDojiSell15 > dojiMaxWaitBars
+    dojiSellArmed15 := false
+if dojiSellArmed4h and not na(barsSinceDojiSell4h) and barsSinceDojiSell4h > dojiMaxWaitBars
+    dojiSellArmed4h := false
+
+// ============================================================
+// GROUP D — Confluence / MEGA BUY / MEGA SELL (ADD-ON, fully independent)
+// Weighted confluence score across every independent signal group above (including Group 11 Doji).
+// This does NOT gate, feed into, or alter any existing signal — it is purely an additional meter
+// that answers "how many things agree right now", and fires its own MEGA BUY / MEGA SELL on top.
+// ============================================================
+megaBullScore = 0.0
+megaBearScore = 0.0
+for i = 0 to megaLookback - 1
+    if buySignal[i]
+        megaBullScore += wSweep
+    if sellSignal[i]
+        megaBearScore += wSweep
+    if buySweepSignal[i]
+        megaBullScore += wGrabSweep
+    if sellSweepSignal[i]
+        megaBearScore += wGrabSweep
+    if trendBuySignal[i]
+        megaBullScore += wTrendExh
+    if trendSellSignal[i]
+        megaBearScore += wTrendExh
+    if trendBreakUp[i] or supportBuySignal[i]
+        megaBullScore += wTrendBreak
+    if levelBreakoutUp[i]
+        megaBullScore += wLevelBreak
+    if levelBreakdownDn[i]
+        megaBearScore += wLevelBreak
+    if buy1Signal[i]
+        megaBullScore += wFreshRetest
+    if sell1Signal[i]
+        megaBearScore += wFreshRetest
+    if freshTLBuySignal[i]
+        megaBullScore += wFreshTL
+    if freshTLSellSignal[i]
+        megaBearScore += wFreshTL
+    if superBuySignal[i]
+        megaBullScore += wSuper
+    if superSellSignal[i]
+        megaBearScore += wSuper
+    if hamBuySignal[i]
+        megaBullScore += wHamStar
+    if starSellSignal[i]
+        megaBearScore += wHamStar
+    if dojiBuySignal[i]
+        megaBullScore += wDojiMTF
+    if dojiSellSignal[i]
+        megaBearScore += wDojiMTF
+
+var bool megaBuyArmed  = true
+var bool megaSellArmed = true
+
+megaBuyRaw  = enableMega and megaBullScore >= megaMinScore and megaBullScore > megaBearScore
+megaSellRaw = enableMega and megaBearScore >= megaMinScore and megaBearScore > megaBullScore
+
+megaBuySignal  = megaBuyRaw  and megaBuyArmed
+megaSellSignal = megaSellRaw and megaSellArmed
+
+if megaBuySignal
+    megaBuyArmed := false
+if megaSellSignal
+    megaSellArmed := false
+if not megaBuyRaw
+    megaBuyArmed := true
+if not megaSellRaw
+    megaSellArmed := true
+
+// ============================================================
+// GROUP 12 — Daily Volume Bias Box (Buy Volume vs Sell Volume for the day) — ADD-ON, fully independent
+// Accumulates up-candle volume vs down-candle volume from the start of each calendar day on the chart
+// and shows which side (buyers or sellers) is carrying more volume so far today.
+// ============================================================
+var float dayUpVolume   = na
+var float dayDownVolume = na
+newDay = ta.change(time("D")) != 0
+
+if newDay or na(dayUpVolume)
+    dayUpVolume := 0.0
+    dayDownVolume := 0.0
+
+if close > open
+    dayUpVolume += volume
+else if close < open
+    dayDownVolume += volume
+else
+    dayUpVolume += volume / 2
+    dayDownVolume += volume / 2
+
+totalDayVolume = dayUpVolume + dayDownVolume
+upVolPct = totalDayVolume > 0 ? dayUpVolume / totalDayVolume * 100 : na
+downVolPct = totalDayVolume > 0 ? dayDownVolume / totalDayVolume * 100 : na
+volBiasSide = na(upVolPct) ? "—" : (upVolPct > downVolPct ? "BUY side" : (downVolPct > upVolPct ? "SELL side" : "Balanced"))
+volBiasColor = na(upVolPct) ? color.gray : (upVolPct > downVolPct ? color.green : (downVolPct > upVolPct ? color.red : color.gray))
+
+f_volPosMap(p) =>
+    p == "bottom_left" ? position.bottom_left : p == "bottom_right" ? position.bottom_right : p == "top_left" ? position.top_left : position.top_right
+
+// ============================================================
+// PLOTTING
+// ============================================================
+
+buySweepFlagged  = enableSweepValidityCheck and buySignal  and not na(barsSinceBreakdownDn) and barsSinceBreakdownDn <= sweepInvalidWindow
+sellSweepFlagged = enableSweepValidityCheck and sellSignal and not na(barsSinceBreakoutUp)  and barsSinceBreakoutUp  <= sweepInvalidWindow
+
+buySweepColor  = buySweepFlagged  ? color.orange : color.lime
+sellSweepColor = sellSweepFlagged ? color.orange : color.red
+
+plotshape(buySignal, title="BUY (sweep)", style=shape.triangleup, location=location.belowbar,
+          color=color.new(buySweepColor, 0), size=size.small, text="BUY")
+plotshape(sellSignal, title="SELL (sweep)", style=shape.triangledown, location=location.abovebar,
+          color=color.new(sellSweepColor, 0), size=size.small, text="SELL")
+
+if showLabels and buySignal
+    label.new(bar_index, low,
+      text=(buySweepFlagged ? "BUY? (sweep — recent breakdown, check)\n" : "BUY (sweep)\n") +
+           "Entry: " + str.tostring(close, format.mintick) +
+           "\nSL: " + str.tostring(buySL, format.mintick) +
+           "\nTP1: " + str.tostring(buyTP1, format.mintick) +
+           "\nTP2: " + str.tostring(buyTP2, format.mintick),
+      style=label.style_label_up, color=color.new(buySweepColor, 20), textcolor=color.white,
+      size=size.small, yloc=yloc.belowbar)
+
+if showLabels and sellSignal
+    label.new(bar_index, high,
+      text=(sellSweepFlagged ? "SELL? (sweep — recent breakout, check)\n" : "SELL (sweep)\n") +
+           "Entry: " + str.tostring(close, format.mintick) +
+           "\nSL: " + str.tostring(sellSL, format.mintick) +
+           "\nTP1: " + str.tostring(sellTP1, format.mintick) +
+           "\nTP2: " + str.tostring(sellTP2, format.mintick),
+      style=label.style_label_down, color=color.new(sellSweepColor, 20), textcolor=color.white,
+      size=size.small, yloc=yloc.abovebar)
+
+if showLevels and buySignal
+    line.new(bar_index, buySL, bar_index + 20, buySL, color=color.new(color.red, 40), style=line.style_dashed)
+    line.new(bar_index, buyTP1, bar_index + 20, buyTP1, color=color.new(color.green, 40), style=line.style_dashed)
+    line.new(bar_index, buyTP2, bar_index + 20, buyTP2, color=color.new(color.green, 0), style=line.style_dashed)
+
+if showLevels and sellSignal
+    line.new(bar_index, sellSL, bar_index + 20, sellSL, color=color.new(color.red, 40), style=line.style_dashed)
+    line.new(bar_index, sellTP1, bar_index + 20, sellTP1, color=color.new(color.green, 40), style=line.style_dashed)
+    line.new(bar_index, sellTP2, bar_index + 20, sellTP2, color=color.new(color.green, 0), style=line.style_dashed)
+
+plotshape(buySweepSignal, title="BuySweep (multi-bar grab)", style=shape.triangleup, location=location.belowbar,
+          color=color.new(color.lime, 0), size=size.small, text="BuySweep")
+plotshape(sellSweepSignal, title="SellSweep (multi-bar grab)", style=shape.triangledown, location=location.abovebar,
+          color=color.new(color.red, 0), size=size.small, text="SellSweep")
+
+if showLabels and buySweepSignal
+    label.new(bar_index, low, text="BuySweep (grab)\nSwept low: " + str.tostring(grabLowLevel, format.mintick) +
+      "\nBars to confirm: " + str.tostring(barsSinceGrabLow),
+      style=label.style_label_up, color=color.new(color.lime, 20), textcolor=color.black,
+      size=size.small, yloc=yloc.belowbar)
+
+if showLabels and sellSweepSignal
+    label.new(bar_index, high, text="SellSweep (grab)\nSwept high: " + str.tostring(grabHighLevel, format.mintick) +
+      "\nBars to confirm: " + str.tostring(barsSinceGrabHigh),
+      style=label.style_label_down, color=color.new(color.red, 20), textcolor=color.black,
+      size=size.small, yloc=yloc.abovebar)
+
+plot(descVal, title="Chart-TF Descending trendline", color=color.new(color.orange, 30), linewidth=1)
+plot(ascVal, title="Chart-TF Ascending trendline", color=color.new(color.blue, 30), linewidth=1)
+
+plotshape(trendBuySignal, title="TrendBuy", style=shape.arrowup, location=location.belowbar,
+          color=color.new(color.blue, 0), size=size.small, text="TrendBuy")
+plotshape(trendSellSignal, title="TrendSell", style=shape.arrowdown, location=location.abovebar,
+          color=color.new(color.orange, 0), size=size.small, text="TrendSell")
+
+if showLabels and trendBuySignal
+    label.new(bar_index, low, text="TrendBuy\nTouches: " + str.tostring(ascTouchCount),
+      style=label.style_label_up, color=color.new(color.blue, 30), textcolor=color.white,
+      size=size.tiny, yloc=yloc.belowbar)
+
+if showLabels and trendSellSignal
+    label.new(bar_index, high, text="TrendSell\nTouches: " + str.tostring(descTouchCount),
+      style=label.style_label_down, color=color.new(color.orange, 30), textcolor=color.white,
+      size=size.tiny, yloc=yloc.abovebar)
+
+plotshape(trendBreakUp, title="TrendBreakUp", style=shape.triangleup, location=location.belowbar,
+          color=color.new(color.yellow, 0), size=size.normal, text="TrendBreakUp")
+plotshape(supportBuySignal, title="SupportBuy", style=shape.arrowup, location=location.belowbar,
+          color=color.new(color.lime, 0), size=size.normal, text="SupportBuy")
+
+if showLabels and trendBreakUp
+    label.new(bar_index, low, text="TrendBreakUp\nResistance test #: " + str.tostring(trendBreakUpTestNum) +
+      "\nBody%: " + str.tostring(bodyRatio * 100, "#.#"),
+      style=label.style_label_up, color=color.new(color.yellow, 20), textcolor=color.black,
+      size=size.small, yloc=yloc.belowbar)
+
+if showLabels and supportBuySignal
+    label.new(bar_index, low, text="SupportBuy\nSupport test #: " + str.tostring(supportBuyTestNum),
+      style=label.style_label_up, color=color.new(color.lime, 20), textcolor=color.black,
+      size=size.small, yloc=yloc.belowbar)
+
+
+plot(freshLowPrice,  title="Fresh Low level (1h)",  color=color.new(color.teal, 50), style=plot.style_circles)
+plot(freshHighPrice, title="Fresh High level (1h)", color=color.new(color.maroon, 50), style=plot.style_circles)
+
+plotshape(buy1Signal, title="Buy1 (fresh-low retest)", style=shape.arrowup,
+          location=location.belowbar, color=color.new(color.lime, 0), size=size.small, text="Buy1")
+plotshape(sell1Signal, title="Sell1 (fresh-high retest)", style=shape.arrowdown,
+          location=location.abovebar, color=color.new(color.red, 0), size=size.small, text="Sell1")
+
+plotshape(breakdownLikelyEvent, title="Breakdown Likely (1h)", style=shape.xcross,
+          location=location.belowbar, color=color.new(color.red, 0), size=size.tiny, text="BD?")
+plotshape(breakoutLikelyEvent, title="Breakout Likely (1h)", style=shape.xcross,
+          location=location.abovebar, color=color.new(color.green, 0), size=size.tiny, text="BO?")
+
+if showLabels and buy1Signal
+    label.new(bar_index, low, text="Buy1\nFresh Low: " + str.tostring(freshLowPrice, format.mintick) +
+      "\nTest #: " + str.tostring(freshLowTestCount),
+      style=label.style_label_up, color=color.new(color.green, 30), textcolor=color.white,
+      size=size.tiny, yloc=yloc.belowbar)
+
+if showLabels and sell1Signal
+    label.new(bar_index, high, text="Sell1\nFresh High: " + str.tostring(freshHighPrice, format.mintick) +
+      "\nTest #: " + str.tostring(freshHighTestCount),
+      style=label.style_label_down, color=color.new(color.red, 30), textcolor=color.white,
+      size=size.tiny, yloc=yloc.abovebar)
+
+plot(fAscVal,  title="Fresh-Low Trendline (1h)",  color=color.new(color.aqua, 20), linewidth=2)
+plot(fDescVal, title="Fresh-High Trendline (1h)", color=color.new(color.fuchsia, 20), linewidth=2)
+
+plotshape(freshTLBuySignal, title="TLBuy (fresh-low trendline tag)", style=shape.triangleup,
+          location=location.belowbar, color=color.new(color.aqua, 0), size=size.small, text="TLBuy")
+plotshape(freshTLSellSignal, title="TLSell (fresh-high trendline tag)", style=shape.triangledown,
+          location=location.abovebar, color=color.new(color.fuchsia, 0), size=size.small, text="TLSell")
+
+if showLabels and freshTLBuySignal
+    label.new(bar_index, low, text="TLBuy (fresh trendline)", style=label.style_label_up,
+      color=color.new(color.aqua, 30), textcolor=color.white, size=size.tiny, yloc=yloc.belowbar)
+
+if showLabels and freshTLSellSignal
+    label.new(bar_index, high, text="TLSell (fresh trendline)", style=label.style_label_down,
+      color=color.new(color.fuchsia, 30), textcolor=color.white, size=size.tiny, yloc=yloc.abovebar)
+
+var table freshTbl = table.new(position.top_right, 3, 24, border_width=1, border_color=color.gray)
+if showFreshLevelBox and barstate.islast
+    table.cell(freshTbl, 0, 0, "TF", text_color=color.white, bgcolor=color.new(color.gray, 20), text_size=size.small)
+    table.cell(freshTbl, 1, 0, "Level", text_color=color.white, bgcolor=color.new(color.gray, 20), text_size=size.small)
+    table.cell(freshTbl, 2, 0, "Price [Tests]", text_color=color.white, bgcolor=color.new(color.gray, 20), text_size=size.small)
+
+    table.cell(freshTbl, 0, 1, "1H", text_color=color.black, bgcolor=color.new(color.red, 60), text_size=size.small)
+    table.cell(freshTbl, 1, 1, "Fresh High", text_color=color.black, bgcolor=color.new(color.red, 60), text_size=size.small)
+    table.cell(freshTbl, 2, 1, (na(freshHighPrice) or not freshHighValid) ? "—" : str.tostring(freshHighPrice, format.mintick) + " [" + str.tostring(freshHighTestCount) + "]", text_color=color.black, bgcolor=color.new(color.red, 60), text_size=size.small)
+
+    table.cell(freshTbl, 0, 2, "1H", text_color=color.black, bgcolor=color.new(color.red, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 2, "High (prev)", text_color=color.black, bgcolor=color.new(color.red, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 2, na(freshHighPricePrev) ? "—" : str.tostring(freshHighPricePrev, format.mintick) + " [" + str.tostring(freshHighTestCountPrev) + "]", text_color=color.black, bgcolor=color.new(color.red, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 3, "1H", text_color=color.black, bgcolor=color.new(color.green, 60), text_size=size.small)
+    table.cell(freshTbl, 1, 3, "Fresh Low", text_color=color.black, bgcolor=color.new(color.green, 60), text_size=size.small)
+    table.cell(freshTbl, 2, 3, (na(freshLowPrice) or not freshLowValid) ? "—" : str.tostring(freshLowPrice, format.mintick) + " [" + str.tostring(freshLowTestCount) + "]", text_color=color.black, bgcolor=color.new(color.green, 60), text_size=size.small)
+
+    table.cell(freshTbl, 0, 4, "1H", text_color=color.black, bgcolor=color.new(color.green, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 4, "Low (prev)", text_color=color.black, bgcolor=color.new(color.green, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 4, na(freshLowPricePrev) ? "—" : str.tostring(freshLowPricePrev, format.mintick) + " [" + str.tostring(freshLowTestCountPrev) + "]", text_color=color.black, bgcolor=color.new(color.green, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 5, "1.5H", text_color=color.black, bgcolor=color.new(color.red, 60), text_size=size.small)
+    table.cell(freshTbl, 1, 5, "Fresh High", text_color=color.black, bgcolor=color.new(color.red, 60), text_size=size.small)
+    table.cell(freshTbl, 2, 5, na(freshHighPrice15) ? "—" : str.tostring(freshHighPrice15, format.mintick) + " [" + str.tostring(freshHighTestCount15) + "]", text_color=color.black, bgcolor=color.new(color.red, 60), text_size=size.small)
+
+    table.cell(freshTbl, 0, 6, "1.5H", text_color=color.black, bgcolor=color.new(color.red, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 6, "High (prev)", text_color=color.black, bgcolor=color.new(color.red, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 6, na(freshHighPrice15Prev) ? "—" : str.tostring(freshHighPrice15Prev, format.mintick) + " [" + str.tostring(freshHighTestCount15Prev) + "]", text_color=color.black, bgcolor=color.new(color.red, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 7, "1.5H", text_color=color.black, bgcolor=color.new(color.green, 60), text_size=size.small)
+    table.cell(freshTbl, 1, 7, "Fresh Low", text_color=color.black, bgcolor=color.new(color.green, 60), text_size=size.small)
+    table.cell(freshTbl, 2, 7, na(freshLowPrice15) ? "—" : str.tostring(freshLowPrice15, format.mintick) + " [" + str.tostring(freshLowTestCount15) + "]", text_color=color.black, bgcolor=color.new(color.green, 60), text_size=size.small)
+
+    table.cell(freshTbl, 0, 8, "1.5H", text_color=color.black, bgcolor=color.new(color.green, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 8, "Low (prev)", text_color=color.black, bgcolor=color.new(color.green, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 8, na(freshLowPrice15Prev) ? "—" : str.tostring(freshLowPrice15Prev, format.mintick) + " [" + str.tostring(freshLowTestCount15Prev) + "]", text_color=color.black, bgcolor=color.new(color.green, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 9, "4H", text_color=color.black, bgcolor=color.new(color.red, 60), text_size=size.small)
+    table.cell(freshTbl, 1, 9, "Fresh High", text_color=color.black, bgcolor=color.new(color.red, 60), text_size=size.small)
+    table.cell(freshTbl, 2, 9, (na(freshHighPrice4h) or not freshHighValid4h) ? "—" : str.tostring(freshHighPrice4h, format.mintick) + " [" + str.tostring(freshHighTestCount4h) + "]", text_color=color.black, bgcolor=color.new(color.red, 60), text_size=size.small)
+
+    table.cell(freshTbl, 0, 10, "4H", text_color=color.black, bgcolor=color.new(color.red, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 10, "High (prev)", text_color=color.black, bgcolor=color.new(color.red, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 10, na(freshHighPrice4hPrev) ? "—" : str.tostring(freshHighPrice4hPrev, format.mintick) + " [" + str.tostring(freshHighTestCount4hPrev) + "]", text_color=color.black, bgcolor=color.new(color.red, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 11, "4H", text_color=color.black, bgcolor=color.new(color.green, 60), text_size=size.small)
+    table.cell(freshTbl, 1, 11, "Fresh Low", text_color=color.black, bgcolor=color.new(color.green, 60), text_size=size.small)
+    table.cell(freshTbl, 2, 11, (na(freshLowPrice4h) or not freshLowValid4h) ? "—" : str.tostring(freshLowPrice4h, format.mintick) + " [" + str.tostring(freshLowTestCount4h) + "]", text_color=color.black, bgcolor=color.new(color.green, 60), text_size=size.small)
+
+    table.cell(freshTbl, 0, 12, "4H", text_color=color.black, bgcolor=color.new(color.green, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 12, "Low (prev)", text_color=color.black, bgcolor=color.new(color.green, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 12, na(freshLowPrice4hPrev) ? "—" : str.tostring(freshLowPrice4hPrev, format.mintick) + " [" + str.tostring(freshLowTestCount4hPrev) + "]", text_color=color.black, bgcolor=color.new(color.green, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 13, "RAW", text_color=color.white, bgcolor=color.new(color.gray, 10), text_size=size.small)
+    table.cell(freshTbl, 1, 13, "DEBUG (1h)", text_color=color.white, bgcolor=color.new(color.gray, 10), text_size=size.small)
+    table.cell(freshTbl, 2, 13, "", bgcolor=color.new(color.gray, 10))
+
+    table.cell(freshTbl, 0, 14, "1h", text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 14, "pivHigh1h", text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 14, na(pivHigh1h) ? "na" : str.tostring(pivHigh1h, format.mintick), text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 15, "1h", text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 15, "pivLow1h", text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 15, na(pivLow1h) ? "na" : str.tostring(pivLow1h, format.mintick), text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 16, "1h", text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 16, "atr1h", text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 16, na(atr1h) ? "na" : str.tostring(atr1h, format.mintick), text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 17, "chart", text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 17, "TF", text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 17, timeframe.period, text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 18, "bars", text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 18, "bar_index", text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 18, str.tostring(bar_index), text_color=color.black, bgcolor=color.new(color.gray, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 19, "1h", text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 19, "freshLowPrice", text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 19, na(freshLowPrice) ? "na" : str.tostring(freshLowPrice, format.mintick), text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 20, "1h", text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 20, "freshHighPrice", text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 20, na(freshHighPrice) ? "na" : str.tostring(freshHighPrice, format.mintick), text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 21, "1h", text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 21, "lastPivLow1h", text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 21, na(lastPivLow1h) ? "na" : str.tostring(lastPivLow1h, format.mintick), text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 22, "1h", text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 22, "lastPivHigh1h", text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 22, na(lastPivHigh1h) ? "na" : str.tostring(lastPivHigh1h, format.mintick), text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+
+    table.cell(freshTbl, 0, 23, "1h", text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+    table.cell(freshTbl, 1, 23, "arrSize/needed", text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+    table.cell(freshTbl, 2, 23, str.tostring(array.size(htHighArr1h)) + " / " + str.tostring(freshPivotLR * 2 + 1), text_color=color.black, bgcolor=color.new(color.orange, 80), text_size=size.small)
+
+plot(resLevel, title="Resistance level (multi-touch)", color=color.new(color.red, 40), style=plot.style_linebr, linewidth=2)
+plot(supLevel, title="Support level (multi-touch)", color=color.new(color.green, 40), style=plot.style_linebr, linewidth=2)
+
+plotshape(levelBreakoutUp, title="BreakoutHigh", style=shape.arrowup, location=location.belowbar,
+          color=color.new(color.lime, 0), size=size.normal, text="BreakoutHigh")
+plotshape(levelBreakdownDn, title="BreakdownLow", style=shape.arrowdown, location=location.abovebar,
+          color=color.new(color.red, 0), size=size.normal, text="BreakdownLow")
+
+if showLabels and levelBreakoutUp
+    label.new(bar_index, low, text="BreakoutHigh\nLevel: " + str.tostring(brokenResLevel, format.mintick) +
+      "\nTouches before break: " + str.tostring(brokenResTouches) +
+      "\nBody%: " + str.tostring(bodyRatio * 100, "#.#"),
+      style=label.style_label_up, color=color.new(color.lime, 20), textcolor=color.white,
+      size=size.small, yloc=yloc.belowbar)
+
+if showLabels and levelBreakdownDn
+    label.new(bar_index, high, text="BreakdownLow\nLevel: " + str.tostring(brokenSupLevel, format.mintick) +
+      "\nTouches before break: " + str.tostring(brokenSupTouches) +
+      "\nBody%: " + str.tostring(bodyRatio * 100, "#.#"),
+      style=label.style_label_down, color=color.new(color.red, 20), textcolor=color.white,
+      size=size.small, yloc=yloc.abovebar)
+
+plotshape(superBuySignal, title="SUPER BUY", style=shape.labelup, location=location.belowbar,
+          color=color.new(color.yellow, 0), textcolor=color.black, size=size.normal, text="SUPER BUY")
+plotshape(superSellSignal, title="SUPER SELL", style=shape.labeldown, location=location.abovebar,
+          color=color.new(color.yellow, 0), textcolor=color.black, size=size.normal, text="SUPER SELL")
+
+if showLabels and superBuySignal
+    label.new(bar_index, low, text="SUPER BUY\nSweep + Zone + Strong candle\nConfluence: " + str.tostring(superBullConfluenceCount),
+      style=label.style_label_up, color=color.new(color.yellow, 10), textcolor=color.black,
+      size=size.small, yloc=yloc.belowbar)
+
+if showLabels and superSellSignal
+    label.new(bar_index, high, text="SUPER SELL\nSweep + Zone + Strong candle\nConfluence: " + str.tostring(superBearConfluenceCount),
+      style=label.style_label_down, color=color.new(color.yellow, 10), textcolor=color.black,
+      size=size.small, yloc=yloc.abovebar)
+
+plotshape(hamBuySignal, title="HamBuy (Hammer MTF breakout)", style=shape.labelup, location=location.belowbar,
+          color=color.new(color.lime, 0), textcolor=color.black, size=size.normal, text="HamBuy")
+plotshape(starSellSignal, title="StarSell (Shooting Star MTF breakout)", style=shape.labeldown, location=location.abovebar,
+          color=color.new(color.red, 0), textcolor=color.white, size=size.normal, text="StarSell")
+
+if showLabels and hamBuySignal
+    label.new(bar_index, low, text="HamBuy\nHammer high broken: " + str.tostring(hamBuyLevelUsed, format.mintick) +
+      "\nSL (hammer low): " + str.tostring(hamBuySL, format.mintick),
+      style=label.style_label_up, color=color.new(color.lime, 20), textcolor=color.black,
+      size=size.small, yloc=yloc.belowbar)
+
+if showLabels and starSellSignal
+    label.new(bar_index, high, text="StarSell\nStar low broken: " + str.tostring(starSellLevelUsed, format.mintick) +
+      "\nSL (star high): " + str.tostring(starSellSL, format.mintick),
+      style=label.style_label_down, color=color.new(color.red, 20), textcolor=color.white,
+      size=size.small, yloc=yloc.abovebar)
+
+var table srTbl = table.new(position.bottom_right, 3, 3, border_width=1, border_color=color.gray)
+if showSRBox and barstate.islast
+    table.cell(srTbl, 0, 0, "TF", text_color=color.white, bgcolor=color.new(color.gray, 20), text_size=size.small)
+    table.cell(srTbl, 1, 0, "Support [Tests]", text_color=color.white, bgcolor=color.new(color.gray, 20), text_size=size.small)
+    table.cell(srTbl, 2, 0, "Resistance [Tests]", text_color=color.white, bgcolor=color.new(color.gray, 20), text_size=size.small)
+    table.cell(srTbl, 0, 1, "1H", text_color=color.black, bgcolor=color.new(color.blue, 70), text_size=size.small)
+    table.cell(srTbl, 1, 1, na(srSup1h) ? "—" : str.tostring(srSup1h, format.mintick) + " [" + str.tostring(srSupCount1h) + "]",
+      text_color=color.black, bgcolor=color.new(color.green, 65), text_size=size.small)
+    table.cell(srTbl, 2, 1, na(srRes1h) ? "—" : str.tostring(srRes1h, format.mintick) + " [" + str.tostring(srResCount1h) + "]",
+      text_color=color.black, bgcolor=color.new(color.red, 65), text_size=size.small)
+    table.cell(srTbl, 0, 2, "4H", text_color=color.black, bgcolor=color.new(color.blue, 70), text_size=size.small)
+    table.cell(srTbl, 1, 2, na(srSup4h) ? "—" : str.tostring(srSup4h, format.mintick) + " [" + str.tostring(srSupCount4h) + "]",
+      text_color=color.black, bgcolor=color.new(color.green, 65), text_size=size.small)
+    table.cell(srTbl, 2, 2, na(srRes4h) ? "—" : str.tostring(srRes4h, format.mintick) + " [" + str.tostring(srResCount4h) + "]",
+      text_color=color.black, bgcolor=color.new(color.red, 65), text_size=size.small)
+
+// ---------------- Group 11 plotting: DojiBuy / DojiSell (ADD-ON) ----------------
+plotshape(dojiBuySignal, title="DojiBuy (1.5H/4H fresh-low Doji breakout)", style=shape.labelup, location=location.belowbar,
+          color=color.new(color.teal, 0), textcolor=color.white, size=size.normal, text="DojiBuy")
+plotshape(dojiSellSignal, title="DojiSell (1.5H/4H fresh-high Doji breakout)", style=shape.labeldown, location=location.abovebar,
+          color=color.new(color.maroon, 0), textcolor=color.white, size=size.normal, text="DojiSell")
+
+if showLabels and dojiBuySignal
+    label.new(bar_index, low, text="DojiBuy\nDoji low: " + str.tostring(dojiBuySL, format.mintick) +
+      "\nLevel broken: " + str.tostring(dojiBuyLevelUsed, format.mintick),
+      style=label.style_label_up, color=color.new(color.teal, 20), textcolor=color.white,
+      size=size.small, yloc=yloc.belowbar)
+
+if showLabels and dojiSellSignal
+    label.new(bar_index, high, text="DojiSell\nDoji high: " + str.tostring(dojiSellSL, format.mintick) +
+      "\nLevel broken: " + str.tostring(dojiSellLevelUsed, format.mintick),
+      style=label.style_label_down, color=color.new(color.maroon, 20), textcolor=color.white,
+      size=size.small, yloc=yloc.abovebar)
+
+// ---------------- Group D plotting: MEGA BUY / MEGA SELL (ADD-ON) ----------------
+plotshape(megaBuySignal, title="MEGA BUY (Confluence)", style=shape.labelup, location=location.belowbar,
+          color=color.new(color.blue, 0), textcolor=color.white, size=size.large, text="MEGA BUY")
+plotshape(megaSellSignal, title="MEGA SELL (Confluence)", style=shape.labeldown, location=location.abovebar,
+          color=color.new(color.purple, 0), textcolor=color.white, size=size.large, text="MEGA SELL")
+
+if showLabels and megaBuySignal
+    label.new(bar_index, low, text="MEGA BUY\nConfluence score: " + str.tostring(megaBullScore, "#.#") +
+      " (min " + str.tostring(megaMinScore, "#.#") + ")" +
+      (showMegaScoreLabel ? "\nOpposite (bear) score: " + str.tostring(megaBearScore, "#.#") : ""),
+      style=label.style_label_up, color=color.new(color.blue, 10), textcolor=color.white,
+      size=size.small, yloc=yloc.belowbar)
+
+if showLabels and megaSellSignal
+    label.new(bar_index, high, text="MEGA SELL\nConfluence score: " + str.tostring(megaBearScore, "#.#") +
+      " (min " + str.tostring(megaMinScore, "#.#") + ")" +
+      (showMegaScoreLabel ? "\nOpposite (bull) score: " + str.tostring(megaBullScore, "#.#") : ""),
+      style=label.style_label_down, color=color.new(color.purple, 10), textcolor=color.white,
+      size=size.small, yloc=yloc.abovebar)
+
+// ---------------- Group 12 plotting: Daily Volume Bias box (ADD-ON) ----------------
+var table volTbl = table.new(f_volPosMap(volBoxPosition), 2, 4, border_width=1, border_color=color.gray)
+if showVolumeBox and barstate.islast
+    table.cell(volTbl, 0, 0, "Daily Volume Bias", text_color=color.white, bgcolor=color.new(color.gray, 20), text_size=size.small)
+    table.cell(volTbl, 1, 0, "", bgcolor=color.new(color.gray, 20))
+    table.cell(volTbl, 0, 1, "Buy Volume", text_color=color.black, bgcolor=color.new(color.green, 70), text_size=size.small)
+    table.cell(volTbl, 1, 1, na(upVolPct) ? "—" : str.tostring(upVolPct, "#.#") + "%", text_color=color.black, bgcolor=color.new(color.green, 70), text_size=size.small)
+    table.cell(volTbl, 0, 2, "Sell Volume", text_color=color.black, bgcolor=color.new(color.red, 70), text_size=size.small)
+    table.cell(volTbl, 1, 2, na(downVolPct) ? "—" : str.tostring(downVolPct, "#.#") + "%", text_color=color.black, bgcolor=color.new(color.red, 70), text_size=size.small)
+    table.cell(volTbl, 0, 3, "Dominant Side", text_color=color.white, bgcolor=color.new(volBiasColor, 40), text_size=size.small)
+    table.cell(volTbl, 1, 3, volBiasSide, text_color=color.white, bgcolor=color.new(volBiasColor, 40), text_size=size.small)
+
+// ============================================================
+// Alerts — one per independent signal
+// ============================================================
+alertcondition(buySignal, title="BUY (Liquidity Sweep)", message="BUY sweep+reversal on {{ticker}} {{interval}}")
+alertcondition(sellSignal, title="SELL (Liquidity Sweep)", message="SELL sweep+reversal on {{ticker}} {{interval}}")
+alertcondition(trendBuySignal, title="TrendBuy (Trendline Exhaustion)", message="TrendBuy: ascending trendline exhausted on {{ticker}} {{interval}}")
+alertcondition(trendSellSignal, title="TrendSell (Trendline Exhaustion)", message="TrendSell: descending trendline exhausted on {{ticker}} {{interval}}")
+alertcondition(trendBreakUp, title="TrendBreakUp (N-touch trendline breakout)", message="TrendBreakUp: descending resistance trendline broken after multiple touches on {{ticker}} {{interval}}")
+alertcondition(supportBuySignal, title="SupportBuy (ascending trendline test)", message="SupportBuy: ascending support trendline tested/held on {{ticker}} {{interval}}")
+alertcondition(buy1Signal, title="Buy1 (Fresh Low Retest, 1h)", message="Buy1: fresh low tested (1h) on {{ticker}} {{interval}}")
+alertcondition(sell1Signal, title="Sell1 (Fresh High Retest, 1h)", message="Sell1: fresh high tested (1h) on {{ticker}} {{interval}}")
+alertcondition(freshTLBuySignal, title="TLBuy (Fresh Trendline, 1h)", message="TLBuy: fresh-low trendline tagged (1h) on {{ticker}} {{interval}}")
+alertcondition(freshTLSellSignal, title="TLSell (Fresh Trendline, 1h)", message="TLSell: fresh-high trendline tagged (1h) on {{ticker}} {{interval}}")
+alertcondition(breakdownLikelyEvent, title="Breakdown Likely (1h level exhausted)", message="Breakdown likely on {{ticker}} {{interval}}")
+alertcondition(breakoutLikelyEvent, title="Breakout Likely (1h level exhausted)", message="Breakout likely on {{ticker}} {{interval}}")
+alertcondition(levelBreakoutUp, title="BreakoutHigh (multi-touch level break)", message="BreakoutHigh: resistance broken with strong body candle on {{ticker}} {{interval}}")
+alertcondition(levelBreakdownDn, title="BreakdownLow (multi-touch level break)", message="BreakdownLow: support broken with strong body candle on {{ticker}} {{interval}}")
+alertcondition(superBuySignal, title="SUPER BUY (Sweep + Zone + Strong Candle)", message="SUPER BUY on {{ticker}} {{interval}}")
+alertcondition(superSellSignal, title="SUPER SELL (Sweep + Zone + Strong Candle)", message="SUPER SELL on {{ticker}} {{interval}}")
+alertcondition(buySweepSignal, title="BuySweep (Multi-Bar Liquidity Grab)", message="BuySweep: sell-side liquidity grabbed, reversal confirmed on {{ticker}} {{interval}}")
+alertcondition(sellSweepSignal, title="SellSweep (Multi-Bar Liquidity Grab)", message="SellSweep: buy-side liquidity grabbed, reversal confirmed on {{ticker}} {{interval}}")
+alertcondition(hamBuySignal, title="HamBuy (Hammer MTF Breakout)", message="HamBuy: hammer at fresh low, high broken with strong 3m+5m confirmation on {{ticker}}")
+alertcondition(starSellSignal, title="StarSell (Shooting Star MTF Breakout)", message="StarSell: shooting star at fresh high, low broken with strong 3m+5m confirmation on {{ticker}}")
+alertcondition(dojiBuySignal, title="DojiBuy (Doji MTF Breakout)", message="DojiBuy: doji at fresh 1.5H/4H low, LTF breakout confirmed on {{ticker}}")
+alertcondition(dojiSellSignal, title="DojiSell (Doji MTF Breakout)", message="DojiSell: doji at fresh 1.5H/4H high, LTF breakdown confirmed on {{ticker}}")
+alertcondition(megaBuySignal, title="MEGA BUY (Weighted Confluence)", message="MEGA BUY: weighted confluence of multiple signals on {{ticker}} {{interval}}")
+alertcondition(megaSellSignal, title="MEGA SELL (Weighted Confluence)", message="MEGA SELL: weighted confluence of multiple signals on {{ticker}} {{interval}}")
